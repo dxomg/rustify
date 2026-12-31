@@ -77,7 +77,7 @@ impl PartialEq for MediaState {
 mod linux {
     use super::*;
     use std::collections::HashMap;
-    use zbus::{Connection, interface, zvariant::OwnedValue};
+    use zbus::{Connection, interface, zvariant::Value};
 
     static BUS: std::sync::OnceLock<Mutex<Option<(Connection, Arc<Mutex<MediaState>>)>>> =
         std::sync::OnceLock::new();
@@ -233,9 +233,9 @@ mod linux {
             self.state.lock().unwrap().status
         }
         #[zbus(property)]
-        fn metadata(&self) -> HashMap<String, OwnedValue> {
+        fn metadata(&self) -> HashMap<String, Value<'static>> {
             let s = self.state.lock().unwrap();
-            let mut map: HashMap<String, OwnedValue> = HashMap::new();
+            let mut map: HashMap<String, Value<'static>> = HashMap::new();
             let id = if s.title.is_empty() {
                 "/org/mpris/MediaPlayer2/TrackList/NoTrack"
             } else {
@@ -243,16 +243,16 @@ mod linux {
             };
             map.insert(
                 "mpris:trackid".into(),
-                OwnedValue::from(zbus::zvariant::ObjectPath::try_from(id).unwrap()),
+                Value::from(zbus::zvariant::ObjectPath::try_from(id).unwrap()),
             );
             if !s.title.is_empty() {
-                map.insert("xesam:title".into(), OwnedValue::from(s.title.clone()));
+                map.insert("xesam:title".into(), Value::from(s.title.clone()));
                 map.insert(
                     "xesam:artist".into(),
-                    OwnedValue::from(vec![s.artist.clone()]),
+                    Value::from(vec![s.artist.clone()]),
                 );
-                map.insert("xesam:album".into(), OwnedValue::from(s.album.clone()));
-                map.insert("mpris:length".into(), OwnedValue::from(s.duration_us));
+                map.insert("xesam:album".into(), Value::from(s.album.clone()));
+                map.insert("mpris:length".into(), Value::from(s.duration_us));
             }
             map
         }

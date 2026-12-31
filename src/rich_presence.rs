@@ -208,7 +208,7 @@ impl DiscordIpc {
         for dir in dirs {
             let path = dir.join(format!("discord-ipc-{index}"));
             if let Ok(stream) = UnixStream::connect(&path) {
-                return Ok(stream.into());
+                return Ok(std::fs::File::from(std::os::fd::OwnedFd::from(stream)));
             }
         }
         Err(std::io::Error::new(
