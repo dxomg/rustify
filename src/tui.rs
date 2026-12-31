@@ -3273,6 +3273,15 @@ fn rebind_name(code: KeyCode) -> String {
     }
 }
 
+fn center_rows(mut rows: Vec<Line<'static>>, height: u16) -> Vec<Line<'static>> {
+    let extra = height.saturating_sub(rows.len() as u16);
+    let top = extra / 2;
+    let mut out = vec![Line::raw(""); top as usize];
+    out.append(&mut rows);
+    out.resize(height as usize, Line::raw(""));
+    out
+}
+
 /// Terminal-lyrics style full-screen lyrics view: giant half-block word-synced
 /// letters, dim context lines, cava-style spectrum bars, and a quiet status line.
 fn draw_lyrics(f: &mut Frame, app: &mut App) {
@@ -3292,12 +3301,7 @@ fn draw_lyrics(f: &mut Frame, app: &mut App) {
         );
         return;
     };
-    let inner = Rect {
-        x: area.x.saturating_add(1),
-        y: area.y.saturating_add(1),
-        width: area.width.saturating_sub(2),
-        height: area.height.saturating_sub(2),
-    };
+    let inner = area;
     let status_h = 1u16;
     let viz_h = if settings.visualizer { 4u16.min(inner.height / 5) } else { 0 };
     let text_area = Rect {
@@ -3427,7 +3431,7 @@ fn draw_lyrics(f: &mut Frame, app: &mut App) {
         )));
     }
     f.render_widget(
-        Paragraph::new(rows)
+        Paragraph::new(center_rows(rows, text_area.height))
             .alignment(Alignment::Center)
             .wrap(ratatui::widgets::Wrap { trim: false }),
         text_area,
@@ -3830,6 +3834,18 @@ mod tests {
             let total: usize = line.spans.iter().map(|s| s.width()).sum();
             assert!(total <= center.width as usize);
         }
+    }
+
+    #[test]
+    fn center_rows_pads_above_and_below() {
+        let rows = vec![Line::raw("a"), Line::raw("b")];
+        let out = center_rows(rows, 10);
+        assert_eq!(out.len(), 10);
+        assert_eq!(out[4].spans[0].content, "a");
+        assert_eq!(out[5].spans[0].content, "b");
+        let tall = center_rows(vec![Line::raw("x")], 2);
+        assert_eq!(tall.len(), 2);
+        assert_eq!(tall[0].spans[0].content, "x");
     }
 
     #[test]
