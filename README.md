@@ -1,5 +1,7 @@
 # rustify
 
+[![Build](https://github.com/dxomg/rustify/actions/workflows/build.yml/badge.svg)](https://github.com/dxomg/rustify/actions/workflows/build.yml)
+
 A tiny Rust **TUI** music player: **Spotify for login + metadata**, **Deezer / YouTube Music for audio**, with a built-in audio-only player (rodio / Symphonia). No video, no Spotify audio decryption.
 
 Inspired by [librespot](https://github.com/librespot-org/librespot), [echo-deezer-extension](https://github.com/LuftVerbot/echo-deezer-extension), and [Eco-Youtube_Music](https://github.com/Abhishek890/Eco-Youtube_Music).
