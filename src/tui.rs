@@ -610,7 +610,7 @@ impl App {
                     }
                     return;
                 }
-                if in_grid && self.pane != Pane::Queue {
+                if in_grid && self.view == View::Home && self.pane != Pane::Queue {
                     self.pane = Pane::List;
                     if let Some(idx) = grid_index_at(
                         r.home_grid,
@@ -622,8 +622,8 @@ impl App {
                     ) {
                         self.list_state.select(Some(idx));
                         self.activate(tx);
+                        return;
                     }
-                    return;
                 }
                 if in_rows {
                     if self.pane == Pane::Queue {
@@ -1295,7 +1295,7 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
     let content_block = Block::default().padding(ratatui::widgets::Padding::horizontal(1));
     let content = content_block.inner(parts[2]);
     app.rects.main_rows = content;
-    app.rects.home_grid = content;
+    app.rects.home_grid = Rect::default();
     f.render_widget(content_block, parts[2]);
 
     if app.pane == Pane::Queue {
@@ -2239,6 +2239,14 @@ mod tests {
             let total: usize = line.spans.iter().map(|s| s.width()).sum();
             assert!(total <= center.width as usize);
         }
+    }
+
+    #[test]
+    fn cleared_hit_rect_does_not_capture_clicks() {
+        // When leaving Home, `home_grid` is cleared so song-list clicks
+        // are not swallowed by the card-grid branch.
+        let lr = LayoutRects::default();
+        assert!(!lr.contains(lr.home_grid, 10, 10));
     }
 
     #[test]
