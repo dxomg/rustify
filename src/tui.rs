@@ -18,7 +18,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
     Frame, Terminal,
 };
 use tokio::sync::mpsc;
@@ -87,9 +87,14 @@ struct LayoutRects {
     lyrics_preview: Rect,
     search: Rect,
     gauge: Rect,
+    volume_slider: Rect,
     btn_prev: Rect,
     btn_play: Rect,
     btn_next: Rect,
+    btn_lyrics: Rect,
+    btn_queue: Rect,
+    btn_settings: Rect,
+    btn_help: Rect,
 }
 
 impl LayoutRects {
@@ -538,6 +543,28 @@ impl App {
                     self.seek_to_column(col);
                     return;
                 }
+                if r.contains(r.volume_slider, col, row) {
+                    self.set_volume_from_column(col);
+                    return;
+                }
+                if r.contains(r.btn_lyrics, col, row) {
+                    if self.now_playing.is_some() {
+                        self.show_lyrics = true;
+                    }
+                    return;
+                }
+                if r.contains(r.btn_queue, col, row) {
+                    self.pane = Pane::Queue;
+                    return;
+                }
+                if r.contains(r.btn_settings, col, row) {
+                    self.show_settings = true;
+                    return;
+                }
+                if r.contains(r.btn_help, col, row) {
+                    self.show_help = true;
+                    return;
+                }
                 if r.contains(r.btn_prev, col, row) {
                     self.player.seek(Duration::ZERO);
                     self.status = "Restarted".into();
@@ -627,6 +654,9 @@ impl App {
             MouseEventKind::Drag(MouseButton::Left) if in_gauge => {
                 self.seek_to_column(col);
             }
+            MouseEventKind::Drag(MouseButton::Left) if r.contains(r.volume_slider, col, row) => {
+                self.set_volume_from_column(col);
+            }
             _ => {}
         }
     }
@@ -655,6 +685,15 @@ impl App {
 
     fn home_grid_columns(width: u16) -> usize {
         if width >= 64 { 3 } else { 2 }
+    }
+
+    fn set_volume_from_column(&mut self, col: u16) {
+        let slider = self.rects.volume_slider;
+        let ratio = seek_ratio(slider, col) as f32;
+        self.player.set_volume(ratio);
+        self.cfg.volume = ratio;
+        self.status = format!("Volume {:.0}%", ratio * 100.0);
+        self.save_cfg();
     }
 
     fn seek_to_column(&mut self, col: u16) {
@@ -1051,7 +1090,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     let show_status = app.cfg.ui.show_status_bar;
     let show_hint = app.cfg.ui.show_help_hint;
 
-    let mut constraints = vec![Constraint::Min(6), Constraint::Length(5)];
+    let mut constraints = vec![Constraint::Min(6), Constraint::Length(4)];
     if show_status || show_hint {
         constraints.push(Constraint::Length(1));
     }
@@ -1605,17 +1644,57 @@ fn draw_right_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-/// Bottom full-width player bar with transport controls and seek bar.
+/// Bottom full-width player bar modeled on Spotify: a "Playing" label,
+/// two-line title/artist, centered transport controls, right utilities with a
+/// clickable volume slider, and a thin progress bar with the time at the fill.
 fn draw_player_bar(f: &mut Frame, app: &mut App, area: Rect) {
     let colors = app.colors.clone();
     let ic = *icons::icons();
     let parts = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
         .split(area);
 
-    let left_w = (area.width * 32 / 100).max(18);
-    let right_w = (area.width * 28 / 100).max(18);
+    // Row 0: section label.
+    let heading = if app.player.is_paused() && app.now_playing.is_some() {
+        " Paused"
+    } else {
+        " Playing"
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(heading, Style::default().fg(colors.dim)))),
+        parts[0],
+    );
+
+    let (title, artist, ratio, pos_s, total_s) = match &app.now_playing {
+        Some(track) => {
+            let pos = app.player.position();
+            let total = track.duration_ms.max(1) as u64;
+            (
+                track.name.clone(),
+                track.artist(),
+                (pos.as_millis() as f64 / total as f64).clamp(0.0, 1.0),
+                format!("{:02}:{:02}", pos.as_secs() / 60, pos.as_secs() % 60),
+                format!("{:02}:{:02}", total / 60_000, (total / 1000) % 60),
+            )
+        }
+        None => (
+            "Nothing playing".into(),
+            String::new(),
+            0.0,
+            "00:00".into(),
+            "00:00".into(),
+        ),
+    };
+
+    // Row 1: title + badge | transport | utility buttons.
+    let left_w = (area.width * 32 / 100).max(16);
+    let right_w = (area.width * 30 / 100).max(23);
     let center_w = area.width.saturating_sub(left_w).saturating_sub(right_w);
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -1624,56 +1703,21 @@ fn draw_player_bar(f: &mut Frame, app: &mut App, area: Rect) {
             Constraint::Length(center_w),
             Constraint::Length(right_w),
         ])
-        .split(parts[0]);
+        .split(parts[1]);
 
-    let (state, title, artist, ratio, label) = match &app.now_playing {
-        Some(track) => {
-            let pos = app.player.position();
-            let total = track.duration_ms.max(1) as u64;
-            let ratio = (pos.as_millis() as f64 / total as f64).clamp(0.0, 1.0);
-            let state = if app.player.is_done() {
-                "…"
-            } else if app.player.is_paused() {
-                ic.pause
-            } else {
-                ic.play
-            };
-            (
-                state.to_string(),
-                track.name.clone(),
-                track.artist(),
-                ratio,
-                format!(
-                    "{:02}:{:02} / {:02}:{:02}   vol {:.0}%",
-                    pos.as_secs() / 60,
-                    pos.as_secs() % 60,
-                    total / 60_000,
-                    (total / 1000) % 60,
-                    app.player.volume() * 100.0
-                ),
-            )
-        }
-        None => (
-            "-".to_string(),
-            "Nothing playing".into(),
-            String::new(),
-            0.0,
-            format!("vol {:.0}%", app.player.volume() * 100.0),
-        ),
+    let badge = if app.now_playing.is_some() {
+        format!(" {}", ic.liked)
+    } else {
+        String::new()
     };
-    let left_line = Line::from(vec![
-        Span::styled(format!(" {state} "), Style::default().fg(colors.accent)),
-        Span::styled(truncate(&title, left_w.saturating_sub(6) as usize), Style::default().fg(colors.fg).add_modifier(Modifier::BOLD)),
+    let title_line = Line::from(vec![
         Span::styled(
-            if artist.is_empty() {
-                String::new()
-            } else {
-                format!(" — {}", truncate(&artist, left_w.saturating_sub((title.chars().count() + 8).min(u16::MAX as usize) as u16) as usize))
-            },
-            Style::default().fg(colors.muted),
+            truncate(&title, left_w.saturating_sub(badge.chars().count() as u16 + 2) as usize),
+            Style::default().fg(colors.fg).add_modifier(Modifier::BOLD),
         ),
+        Span::styled(badge, Style::default().fg(colors.highlight)),
     ]);
-    f.render_widget(Paragraph::new(left_line), cols[0]);
+    f.render_widget(Paragraph::new(title_line), cols[0]);
 
     let toggle = if app.player.is_paused() { ic.play } else { ic.pause };
     let (buttons, line) = transport_buttons(
@@ -1688,29 +1732,92 @@ fn draw_player_bar(f: &mut Frame, app: &mut App, area: Rect) {
     [app.rects.btn_prev, app.rects.btn_play, app.rects.btn_next] = buttons;
     f.render_widget(Paragraph::new(line), cols[1]);
 
-    let right_text = format!(
-        "{} / {}   {}",
-        app.cfg.source,
-        app.cfg.audio_quality,
-        truncate(&app.status, right_w.saturating_sub(24) as usize)
-    );
+    let utils = [("L", "lyrics"), ("Q", "queue"), ("S", "settings"), ("?", "help")];
+    let util_w = 5u16;
+    let util_gap = 1u16;
+    let util_total = util_w * utils.len() as u16 + util_gap * (utils.len() as u16 - 1);
+    let util_x = cols[2].x.saturating_add(cols[2].width.saturating_sub(util_total));
+    let util_pad = util_x.saturating_sub(cols[2].x) as usize;
+    let mut util_spans = vec![Span::raw(" ".repeat(util_pad))];
+    for (i, (key, _)) in utils.iter().enumerate() {
+        let rect = Rect {
+            x: util_x.saturating_add(i as u16 * (util_w + util_gap)),
+            y: parts[1].y,
+            width: util_w,
+            height: 1,
+        };
+        match i {
+            0 => app.rects.btn_lyrics = rect,
+            1 => app.rects.btn_queue = rect,
+            2 => app.rects.btn_settings = rect,
+            _ => app.rects.btn_help = rect,
+        }
+        util_spans.push(Span::styled(
+            format!("[{key}]"),
+            Style::default().fg(if i == 0 { colors.info } else { colors.muted }),
+        ));
+        if i + 1 < utils.len() {
+            util_spans.push(Span::raw(" "));
+        }
+    }
+    f.render_widget(Paragraph::new(Line::from(util_spans)), cols[2]);
+
+    // Row 2: artist on the left; source/quality + clickable volume bar on the right.
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            right_text,
-            Style::default().fg(if app.status_error { colors.error } else { colors.dim }),
-        )))
-        .alignment(Alignment::Right),
-        cols[2],
+            truncate(&artist, left_w.saturating_sub(2) as usize),
+            Style::default().fg(colors.muted),
+        ))),
+        Rect { x: parts[2].x.saturating_add(1), y: parts[2].y, width: left_w.saturating_sub(1), height: 1 },
     );
+    let vol_slots = 10u16;
+    let vol_box_w = vol_slots + 2;
+    let info = format!(" {} / {} ", app.cfg.source, app.cfg.audio_quality);
+    let right_end = parts[2].x.saturating_add(parts[2].width);
+    let vol_x = right_end.saturating_sub(vol_box_w);
+    let info_x = vol_x.saturating_sub(info.len() as u16);
+    let info_pad = info_x.saturating_sub(parts[2].x) as usize;
+    let filled = (app.player.volume().clamp(0.0, 1.0) * vol_slots as f32).round() as u16;
+    let vol_line = Line::from(vec![
+        Span::raw(" ".repeat(info_pad)),
+        Span::styled(info, Style::default().fg(colors.dim)),
+        Span::styled("[", Style::default().fg(colors.dim)),
+        Span::styled("=".repeat(filled as usize), Style::default().fg(colors.accent)),
+        Span::styled("-".repeat((vol_slots - filled) as usize), Style::default().fg(colors.dim)),
+        Span::styled("]", Style::default().fg(colors.dim)),
+    ]);
+    app.rects.volume_slider = Rect {
+        x: vol_x.saturating_add(1),
+        y: parts[2].y,
+        width: vol_slots,
+        height: 1,
+    };
+    f.render_widget(Paragraph::new(vol_line), parts[2]);
 
-    app.rects.gauge = parts[1];
-    f.render_widget(
-        Gauge::default()
-            .gauge_style(Style::default().fg(colors.accent).bg(colors.bar_bg))
-            .ratio(ratio)
-            .label(label),
-        parts[1],
-    );
+    // Row 3: full-width progress bar with the time right after the fill.
+    app.rects.gauge = parts[3];
+    let width = parts[3].width as usize;
+    let time = format!(" {pos_s} / {total_s} ");
+    let filled = ((ratio * width as f64).round() as usize).min(width.saturating_sub(time.len()));
+    let used = filled + time.len();
+    let mut spans = Vec::new();
+    if filled > 0 {
+        spans.push(Span::styled(
+            " ".repeat(filled),
+            Style::default().bg(colors.accent),
+        ));
+    }
+    spans.push(Span::styled(
+        time,
+        Style::default().fg(colors.fg).bg(colors.bar_bg),
+    ));
+    if used < width {
+        spans.push(Span::styled(
+            " ".repeat(width - used),
+            Style::default().bg(colors.bar_bg),
+        ));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), parts[3]);
 }
 
 /// Key name stored in the config when rebinding an action. Single characters
@@ -1985,7 +2092,7 @@ fn draw_help(f: &mut Frame, app: &App) {
         Line::from("scroll wheel    move selection"),
         Line::from("click search    type a query"),
         Line::from("click transport prev / play / next"),
-        Line::from("click lyrics    open full lyrics view"),
+        Line::from("click [L][Q][S][?] lyrics / queue / settings / help"),
         Line::from("click/drag bar  seek"),
         Line::from(""),
         Line::from(Span::styled(

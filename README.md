@@ -79,8 +79,10 @@ sidebar, and a full-width bottom player bar.
 │   * Mix    │ └──────────┘ └──────────┘ └──────────┘   │ └──────────────┘ │
 └────────────┴──────────────────────────────────────────┴────────────────┘
 ┌───────────────────────────────────────────────────────────────────────┐
-│ > Track — Artist                 [ |< ]  [ || ]  [ >| ]  auto/high vol │
-│ ███████████████████░░░░░░░░░░░░░░░░░   01:35 / 03:12                  │
+│ Playing                                                               │
+│ Pensamientos Intrusivos <3          [ |< ] [ || ] [ >| ]  [L][Q][S][?] │
+│ Kali Uchis                                      auto / high [========--]│
+│ ██████████████████████████████ 1:35 / 3:12                            │
 └───────────────────────────────────────────────────────────────────────┘
   Status message   |   S settings   l lyrics   ? help
 ```
@@ -128,6 +130,8 @@ Every key above (except the built-in `j`/`k` aliases) can be rebound in the
 | Scroll wheel | Move selection in the hovered pane |
 | Click the search box | Focus search input and type |
 | Click the transport buttons | Restart / pause-resume / next track |
+| Click `[L]` `[Q]` `[S]` `[?]` | Lyrics / queue / settings / help |
+| Click or drag the volume bar | Set playback volume |
 | Click the right sidebar | Open the full-screen lyrics view |
 | Click or drag the progress bar | Seek within the current track |
 | Click anywhere | Close the help overlay or lyrics view |
