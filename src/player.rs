@@ -16,6 +16,7 @@ use crate::{
     http_stream::HttpStream,
     opus_webm::WebmOpusSource,
     sources::AudioSource,
+    visualizer::{AudioTap, Spectrum},
 };
 
 #[derive(Debug, Error)]
@@ -44,6 +45,7 @@ struct Inner {
     paused: AtomicBool,
     volume_milli: AtomicU32,
     error: Mutex<Option<String>>,
+    spectrum: Spectrum,
 }
 
 /// Non-blocking, controllable audio-only player.
@@ -61,8 +63,14 @@ impl AudioPlayer {
                 paused: AtomicBool::new(false),
                 volume_milli: AtomicU32::new((volume.clamp(0.0, 1.0) * 1000.0) as u32),
                 error: Mutex::new(None),
+                spectrum: Spectrum::default(),
             }),
         }
+    }
+
+    /// Live frequency-band levels for the cava-style visualizer.
+    pub fn spectrum(&self) -> Spectrum {
+        self.inner.spectrum.clone()
     }
 
     pub fn volume(&self) -> f32 {
@@ -263,9 +271,13 @@ fn play_inner(
             t.abort(cache::audio());
         }
         let errored = Arc::new(AtomicBool::new(false));
-        let (playable, new_ticket) =
+        let (decoder, new_ticket) =
             open_decoder(source, if resume_at.is_zero() { cache_key.clone() } else { None })?;
         ticket = new_ticket;
+        let playable: Box<dyn Source<Item = f32> + Send> = Box::new(AudioTap::new(
+            decoder,
+            inner.spectrum.clone(),
+        ));
         let sink = match open_sink(errored.clone()) {
             Ok(sink) => sink,
             Err(err) => {

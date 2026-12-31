@@ -25,6 +25,7 @@ pub struct LyricWord {
 #[derive(Debug, Clone)]
 pub struct LyricLine {
     pub start_ms: u64,
+    #[allow(dead_code)]
     pub end_ms: Option<u64>,
     pub text: String,
     pub words: Vec<LyricWord>,
@@ -68,6 +69,13 @@ type CacheValue = Option<Lyrics>;
 fn cache() -> &'static Mutex<HashMap<String, (Instant, CacheValue)>> {
     static CACHE: OnceLock<Mutex<HashMap<String, (Instant, CacheValue)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Clear the in-session lyrics cache (used by `r` in the lyrics view).
+pub fn invalidate_cache() {
+    if let Ok(mut c) = cache().lock() {
+        c.clear();
+    }
 }
 
 /// Look up synced lyrics for a Spotify track. Tries Deezer word-timed lyrics

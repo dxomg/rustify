@@ -156,11 +156,11 @@ impl FromStr for Source {
 #[serde(rename_all = "lowercase")]
 pub enum LyricsFont {
     /// Regular terminal text.
-    #[default]
     Normal,
     /// Larger spaced-out text.
     Compact,
     /// Giant half-block pixel letters (like terminal-lyrics).
+    #[default]
     Block,
 }
 
@@ -219,8 +219,8 @@ impl std::fmt::Display for LineStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LyricsCase {
-    #[default]
     AsWritten,
+    #[default]
     Lower,
     Upper,
 }
@@ -263,6 +263,9 @@ pub struct LyricsSettings {
     /// Show the full line with sung words highlighted instead of one word at a time.
     pub whole_lines: bool,
     pub show_source: bool,
+    pub show_title: bool,
+    /// Cava-style spectrum bars under the lyrics.
+    pub visualizer: bool,
     /// Lines of context to show above/below the active line.
     pub context_lines: u16,
     /// Global sync offset in milliseconds (negative = earlier).
@@ -275,12 +278,14 @@ impl Default for LyricsSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            font: LyricsFont::Normal,
+            font: LyricsFont::Block,
             line_style: LineStyle::Highlight,
-            case: LyricsCase::AsWritten,
+            case: LyricsCase::Lower,
             whole_lines: false,
             show_source: true,
-            context_lines: 4,
+            show_title: true,
+            visualizer: true,
+            context_lines: 2,
             offset_ms: 0,
             providers: vec!["deezer".into(), "lrclib".into()],
         }

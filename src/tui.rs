@@ -2198,11 +2198,61 @@ impl App {
                     self.status = "Lyrics offset reset".into();
                 }
                 Some(Action::RefreshMeta) => {}
-                _ => {
-                    if key.code == KeyCode::Esc {
-                        self.show_lyrics = false;
+                _ => match key.code {
+                    KeyCode::Esc => self.show_lyrics = false,
+                    KeyCode::Char('f') => {
+                        self.cfg.lyrics.font = self.cfg.lyrics.font.next();
+                        self.save_cfg();
                     }
-                }
+                    KeyCode::Char('c') => {
+                        self.cfg.lyrics.case = self.cfg.lyrics.case.next();
+                        self.save_cfg();
+                    }
+                    KeyCode::Char('w') => {
+                        self.cfg.lyrics.whole_lines = !self.cfg.lyrics.whole_lines;
+                        self.save_cfg();
+                    }
+                    KeyCode::Char('h') => {
+                        self.cfg.lyrics.line_style = self.cfg.lyrics.line_style.next();
+                        self.save_cfg();
+                    }
+                    KeyCode::Char('v') => {
+                        self.cfg.lyrics.visualizer = !self.cfg.lyrics.visualizer;
+                        self.save_cfg();
+                    }
+                    KeyCode::Char('s') => {
+                        self.cfg.lyrics.show_source = !self.cfg.lyrics.show_source;
+                        self.save_cfg();
+                    }
+                    KeyCode::Char('t') => {
+                        self.cfg.lyrics.show_title = !self.cfg.lyrics.show_title;
+                        self.save_cfg();
+                    }
+                    KeyCode::Char('<') => {
+                        self.cfg.lyrics.offset_ms -= 1000;
+                        self.save_cfg();
+                        self.status = format!("Lyrics offset {:+} ms", self.cfg.lyrics.offset_ms);
+                    }
+                    KeyCode::Char('>') => {
+                        self.cfg.lyrics.offset_ms += 1000;
+                        self.save_cfg();
+                        self.status = format!("Lyrics offset {:+} ms", self.cfg.lyrics.offset_ms);
+                    }
+                    KeyCode::Char('r') => {
+                        crate::lyrics::invalidate_cache();
+                        if let Some(track) = self.now_playing.clone() {
+                            let http = self.http.clone();
+                            let cfg = self.cfg.clone();
+                            let tx = tx.clone();
+                            tokio::spawn(async move {
+                                let lyrics = fetch_lyrics(&http, &track, &cfg.lyrics).await;
+                                let _ = tx.send(Msg::Lyrics(lyrics));
+                            });
+                        }
+                        self.status = "Refreshing lyrics…".into();
+                    }
+                    _ => {}
+                },
             }
             return;
         }
@@ -3223,16 +3273,8 @@ fn rebind_name(code: KeyCode) -> String {
     }
 }
 
-fn aligned_slice(text: &str, width: usize) -> Vec<char> {
-    // Keep the tail of the line so the newest sung words stay visible.
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= width || width == 0 {
-        chars
-    } else {
-        chars[chars.len() - width..].to_vec()
-    }
-}
-
+/// Terminal-lyrics style full-screen lyrics view: giant half-block word-synced
+/// letters, dim context lines, cava-style spectrum bars, and a quiet status line.
 fn draw_lyrics(f: &mut Frame, app: &mut App) {
     let colors = app.colors.clone();
     let cfg = app.cfg.clone();
@@ -3250,188 +3292,239 @@ fn draw_lyrics(f: &mut Frame, app: &mut App) {
         );
         return;
     };
-    let raw_pos = app.player.position().as_millis() as u64;
-    let pos_ms = (raw_pos as i64 + settings.offset_ms).max(0) as u64;
-    let title = format!(" Lyrics — {} — {} ", track.name, track.artists.join(", "));
-    let block = Block::default().borders(Borders::ALL).title(title);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+    let inner = Rect {
+        x: area.x.saturating_add(1),
+        y: area.y.saturating_add(1),
+        width: area.width.saturating_sub(2),
+        height: area.height.saturating_sub(2),
+    };
+    let status_h = 1u16;
+    let viz_h = if settings.visualizer { 4u16.min(inner.height / 5) } else { 0 };
+    let text_area = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: inner.width,
+        height: inner.height.saturating_sub(status_h + viz_h),
+    };
 
-    let width = inner.width.max(1) as usize;
-    let mut rows: Vec<Line> = Vec::new();
-
+    let pos_ms = (app.player.position().as_millis() as i64 + settings.offset_ms).max(0) as u64;
     let active_style = Style::default().fg(colors.highlight).add_modifier(Modifier::BOLD);
     let sung_style = Style::default().fg(colors.highlight);
-    let past_style = Style::default().fg(colors.dim);
-    let future_style = Style::default().fg(colors.muted);
+    let dim_style = Style::default().fg(colors.dim);
+
+    let mut giant: Vec<(String, Style)> = Vec::new();
+    let mut context_above: Vec<String> = Vec::new();
+    let mut context_below: Vec<String> = Vec::new();
 
     match &app.lyrics {
-        None => rows.push(Line::from(Span::styled(
-            if settings.enabled { "Loading lyrics…" } else { "Lyrics disabled" },
-            Style::default().fg(if settings.enabled { colors.dim } else { colors.error }),
-        ))),
-        Some(lyrics) if lyrics.lines.is_empty() => rows.push(Line::from(Span::styled(
-            "No lyrics found for this track",
-            Style::default().fg(colors.error),
-        ))),
+        None => giant.push((
+            if settings.enabled { "Loading lyrics…" } else { "Lyrics disabled" }.into(),
+            dim_style,
+        )),
+        Some(lyrics) if lyrics.lines.is_empty() => {
+            giant.push(("No lyrics found".into(), Style::default().fg(colors.error)));
+        }
         Some(lyrics) => {
             let active = lyrics.active_index(pos_ms).unwrap_or(0);
+            let line = &lyrics.lines[active];
+            let ctx = settings.context_lines as usize;
+            context_above = lyrics.lines[active.saturating_sub(ctx)..active]
+                .iter()
+                .map(|l| settings.case.apply(&l.text))
+                .collect();
+            context_below = lyrics.lines[(active + 1)..(active + 1 + ctx).min(lyrics.lines.len())]
+                .iter()
+                .map(|l| settings.case.apply(&l.text))
+                .collect();
+
             let active_word = lyrics.active_word(active, pos_ms);
-            let total = lyrics.lines.len();
+            let has_words = !line.words.is_empty();
 
-            // Window of lines depending on font size.
-            let line_rows: usize = match settings.font {
-                LyricsFont::Normal => 1,
-                LyricsFont::Compact => 2,
-                LyricsFont::Block => 4,
-            };
-            let visible = (inner.height.max(1) as usize / line_rows).max(1);
-            let ctx = (settings.context_lines as usize).min(visible / 2);
-            let start = active.saturating_sub(ctx);
-            let end = (active + ctx + 1).min(total);
-
-            // Block font: show one line at a time (the active one).
-            if settings.font == LyricsFont::Block {
-                let line = &lyrics.lines[active];
-                let text = settings.case.apply(&line.text);
-                let rows_needed = block_font::render(&text, active_style);
-                for r in rows_needed {
-                    rows.push(r);
+            if !settings.whole_lines && has_words {
+                // Word-by-word: the sung word is the giant block text, and the
+                // upcoming word is shown dim beside it.
+                let wi = active_word.unwrap_or(0);
+                let cur = settings.case.apply(&line.words[wi].text);
+                giant.push((cur, active_style));
+                if let Some(next) = line.words.get(wi + 1) {
+                    giant.push((" ".into(), dim_style));
+                    giant.push((settings.case.apply(&next.text), dim_style));
                 }
-            } else {
-                for idx in start..end {
-                    if settings.font == LyricsFont::Compact && idx > start {
-                        rows.push(Line::raw(""));
-                    }
-                    let line = &lyrics.lines[idx];
-                    let rendered = if settings.font == LyricsFont::Compact {
-                        settings.case.apply(&line.text).chars().map(|c| c.to_string()).collect::<Vec<_>>().join(" ")
-                    } else {
-                        settings.case.apply(&line.text)
-                    };
-                    let is_active = idx == active;
-                    let base = if is_active {
-                        active_style
-                    } else if idx < active {
-                        past_style
-                    } else {
-                        future_style
-                    };
-
-                    if !is_active || settings.line_style == LineStyle::Plain {
-                        let style = if is_active { active_style } else { base };
-                        rows.push(Line::from(Span::styled(rendered, style)));
-                        continue;
-                    }
-
-                    if settings.whole_lines {
-                        rows.push(Line::from(Span::styled(rendered, active_style)));
-                        continue;
-                    }
-
-                    match settings.line_style {
+            } else if settings.whole_lines && has_words && settings.line_style != LineStyle::Plain {
+                // Whole line with per-word progress styling.
+                for (wi, word) in line.words.iter().enumerate() {
+                    let text = settings.case.apply(&word.text);
+                    let style = match settings.line_style {
                         LineStyle::Highlight => {
-                            if line.words.is_empty() {
-                                rows.push(Line::from(Span::styled(rendered, active_style)));
+                            if Some(wi) == active_word {
+                                Style::default().fg(colors.info).add_modifier(Modifier::BOLD)
+                            } else if active_word.is_some_and(|aw| wi <= aw) {
+                                sung_style
                             } else {
-                                let mut spans = Vec::new();
-                                for (wi, word) in line.words.iter().enumerate() {
-                                    let text = settings.case.apply(&word.text);
-                                    let ws = if Some(wi) == active_word {
-                                        Style::default()
-                                            .fg(colors.info)
-                                            .add_modifier(Modifier::BOLD)
-                                    } else if active_word.is_some_and(|aw| wi < aw) {
-                                        sung_style
-                                    } else {
-                                        Style::default().fg(colors.fg)
-                                    };
-                                    spans.push(Span::styled(text, ws));
-                                }
-                                rows.push(Line::from(spans));
+                                dim_style
                             }
                         }
                         LineStyle::Reveal => {
-                            // Show only the words sung so far (plus the current one)
-                            // when word timing exists, otherwise whole line.
-                            if line.words.is_empty() {
-                                rows.push(Line::from(Span::styled(rendered, active_style)));
+                            if active_word.is_some_and(|aw| wi <= aw) {
+                                active_style
                             } else {
-                                let upto = active_word.map(|w| w + 1).unwrap_or(line.words.len());
-                                let mut spans = Vec::new();
-                                for (wi, word) in line.words.iter().enumerate().take(upto) {
-                                    let text = settings.case.apply(&word.text);
-                                    let ws = if Some(wi) == active_word {
-                                        Style::default()
-                                            .fg(colors.info)
-                                            .add_modifier(Modifier::BOLD)
-                                    } else {
-                                        sung_style
-                                    };
-                                    spans.push(Span::styled(text, ws));
-                                }
-                                rows.push(Line::from(spans));
+                                dim_style
                             }
                         }
                         LineStyle::Brighten => {
-                            let progress = if let (Some(aw), false) = (active_word, line.words.is_empty()) {
-                                Some(aw)
+                            if active_word.is_some_and(|aw| wi <= aw) {
+                                active_style
                             } else {
-                                None
-                            };
-                            if line.words.is_empty() || progress.is_none() {
-                                // Fall back to a horizontal progress wipe.
-                                let chars = aligned_slice(&rendered, width);
-                                let elapsed = line.end_ms.map(|e| {
-                                    let span = e.saturating_sub(line.start_ms).max(1);
-                                    pos_ms.saturating_sub(line.start_ms).min(span) as f64 / span as f64
-                                }).unwrap_or(0.0);
-                                let split = (chars.len() as f64 * elapsed) as usize;
-                                let bright: String = chars[..split.min(chars.len())].iter().collect();
-                                let dim: String = chars[split.min(chars.len())..].iter().collect();
-                                rows.push(Line::from(vec![
-                                    Span::styled(bright, active_style),
-                                    Span::styled(dim, future_style),
-                                ]));
-                            } else {
-                                let aw = progress.unwrap();
-                                let mut spans = Vec::new();
-                                for (wi, word) in line.words.iter().enumerate() {
-                                    let text = settings.case.apply(&word.text);
-                                    let ws = if wi <= aw { active_style } else { future_style };
-                                    spans.push(Span::styled(text, ws));
-                                }
-                                rows.push(Line::from(spans));
+                                dim_style
                             }
                         }
-                        LineStyle::Plain => {
-                            rows.push(Line::from(Span::styled(rendered, base)));
-                        }
-                    }
+                        LineStyle::Plain => active_style,
+                    };
+                    giant.push((text, style));
+                    giant.push((" ".into(), Style::default()));
                 }
+            } else {
+                giant.push((settings.case.apply(&line.text), active_style));
             }
         }
     }
 
-    let para = Paragraph::new(rows)
-        .alignment(Alignment::Center)
-        .wrap(ratatui::widgets::Wrap { trim: false });
-    f.render_widget(para, inner);
+    // Context lines (dim, small) above and below the giant words.
+    let mut rows: Vec<Line> = Vec::new();
+    let max_chars = text_area.width.max(1) as usize;
+    for text in context_above {
+        rows.push(Line::from(Span::styled(
+            truncate(&text, max_chars),
+            dim_style,
+        )));
+    }
 
-    if settings.show_source {
-        let source = app.lyrics.as_ref().map(|l| l.source.as_str()).unwrap_or("");
-        let footer = Rect {
+    match settings.font {
+        LyricsFont::Block => {
+            // 6 terminal cells per character (5px + 1 spacing); wrap if too wide.
+            let max_per_row = (max_chars / 6).max(1);
+            for chunk in wrap_block_chunks(&giant, max_per_row) {
+                for row in block_font::render_spans(&chunk) {
+                    rows.push(row);
+                }
+            }
+        }
+        LyricsFont::Compact => {
+            let text: String = giant.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join(" ");
+            let spaced = text.chars().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
+            rows.push(Line::from(Span::styled(truncate(&spaced, max_chars), active_style)));
+        }
+        LyricsFont::Normal => {
+            let text: String = giant.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>().join("");
+            rows.push(Line::from(Span::styled(truncate(&text, max_chars), active_style)));
+        }
+    }
+
+    for text in context_below {
+        rows.push(Line::from(Span::styled(
+            truncate(&text, max_chars),
+            dim_style,
+        )));
+    }
+    f.render_widget(
+        Paragraph::new(rows)
+            .alignment(Alignment::Center)
+            .wrap(ratatui::widgets::Wrap { trim: false }),
+        text_area,
+    );
+
+    // Cava-style spectrum bars standing on the status line.
+    if viz_h > 0 {
+        let viz_area = Rect {
             x: inner.x,
-            y: inner.y + inner.height.saturating_sub(1),
+            y: text_area.y.saturating_add(text_area.height),
             width: inner.width,
-            height: 1,
+            height: viz_h,
         };
+        draw_spectrum_bars(f, app, viz_area);
+    }
+
+    // Status line: source / offset (left), keys / track title (right).
+    let status_y = inner.y.saturating_add(inner.height.saturating_sub(status_h));
+    let status_area = Rect { x: inner.x, y: status_y, width: inner.width, height: status_h };
+    let left = if settings.show_source {
+        format!(
+            " {}  offset {:+}ms ",
+            app.lyrics.as_ref().map(|l| l.source.as_str()).unwrap_or(""),
+            settings.offset_ms
+        )
+    } else {
+        String::new()
+    };
+    let right = if settings.show_title {
+        format!(" {} — {} ", track.name, track.artist())
+    } else {
+        " ? for keys ".into()
+    };
+    let half = status_area.width / 2;
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate(&left, half as usize),
+            dim_style,
+        ))),
+        Rect { x: status_area.x, y: status_y, width: half, height: 1 },
+    );
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate(&right, (status_area.width - half) as usize),
+            dim_style,
+        )))
+        .alignment(Alignment::Right),
+        Rect { x: status_area.x.saturating_add(half), y: status_y, width: status_area.width - half, height: 1 },
+    );
+}
+
+/// Wrap styled text chunks to `max_chars` characters per block-font row.
+fn wrap_block_chunks(chunks: &[(String, Style)], max_chars: usize) -> Vec<Vec<(String, Style)>> {
+    let mut out = Vec::new();
+    let mut cur: Vec<(String, Style)> = Vec::new();
+    let mut used = 0usize;
+    for (text, style) in chunks {
+        for word in text.split_inclusive(' ') {
+            let w = word.chars().count();
+            if used > 0 && used + w > max_chars {
+                out.push(std::mem::take(&mut cur));
+                used = 0;
+            }
+            cur.push((word.to_string(), *style));
+            used += w;
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Draw cava-style frequency bars from the live playback spectrum.
+fn draw_spectrum_bars(f: &mut Frame, app: &App, area: Rect) {
+    let colors = app.colors.clone();
+    let bands = app.player.spectrum().snapshot();
+    if bands.is_empty() || area.height == 0 || area.width == 0 {
+        return;
+    }
+    let cols = bands.len();
+    let col_w = (area.width as usize / cols).max(1);
+    let bar_h = area.height as usize;
+    let style = Style::default().fg(colors.dim);
+    for row in 0..bar_h {
+        let from_top = bar_h - 1 - row;
+        let mut line = String::with_capacity(area.width as usize);
+        for level in &bands {
+            let height = (level.clamp(0.0, 1.0) * bar_h as f32).round() as usize;
+            let filled = from_top >= bar_h.saturating_sub(height);
+            for _ in 0..col_w {
+                line.push(if filled { '█' } else { ' ' });
+            }
+        }
         f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                format!(" {source}  offset {:+}ms  Esc: close ", settings.offset_ms),
-                Style::default().fg(colors.dim),
-            ))),
-            footer,
+            Paragraph::new(Line::from(Span::styled(line, style))),
+            Rect { x: area.x, y: area.y + row as u16, width: area.width, height: 1 },
         );
     }
 }
@@ -3740,6 +3833,19 @@ mod tests {
     }
 
     #[test]
+    fn wrap_block_chunks_splits_long_lines() {
+        let chunks = vec![
+            ("hello ".into(), Style::default()),
+            ("world ".into(), Style::default()),
+            ("again".into(), Style::default()),
+        ];
+        let rows = wrap_block_chunks(&chunks, 12);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].iter().map(|(t, _)| t.as_str()).collect::<String>(), "hello world ");
+        assert_eq!(rows[1].iter().map(|(t, _)| t.as_str()).collect::<String>(), "again");
+    }
+
+    #[test]
     fn cleared_hit_rect_does_not_capture_clicks() {
         // When leaving Home, `home_grid` is cleared so song-list clicks
         // are not swallowed by the card-grid branch.
@@ -3759,9 +3865,4 @@ mod tests {
         assert_eq!(grid_index_at(area, 61, 1, 8, 3, 3), None);
     }
 
-    #[test]
-    fn aligned_slice_keeps_tail() {
-        assert_eq!(aligned_slice("hello", 10), vec!['h', 'e', 'l', 'l', 'o']);
-        assert_eq!(aligned_slice("hello world", 5), vec!['w', 'o', 'r', 'l', 'd']);
-    }
 }

@@ -3,6 +3,7 @@ use tokio::sync::mpsc;
 
 /// Commands coming from OS media controls (MPRIS on Linux).
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 pub enum MediaCommand {
     Play,
     Pause,

@@ -144,7 +144,7 @@ impl SettingsTab {
     pub fn rows(self) -> usize {
         match self {
             Self::Theme => 10,
-            Self::Lyrics => 10,
+            Self::Lyrics => 12,
             Self::Audio => 7,
             Self::Ui => 4,
             Self::Cache => 4,
@@ -187,10 +187,12 @@ fn row(cfg: &Config, tab: SettingsTab, idx: usize) -> Option<(String, String, Op
                 3 => ("letter case".into(), l.case.to_string(), None),
                 4 => ("whole lines".into(), on_off(l.whole_lines), None),
                 5 => ("show source".into(), on_off(l.show_source), None),
-                6 => ("context lines".into(), l.context_lines.to_string(), None),
-                7 => ("sync offset (ms)".into(), format!("{:+} (, / .)", l.offset_ms), None),
-                8 => ("provider 1".into(), cfg.lyrics.providers.first().cloned().unwrap_or_default(), None),
-                9 => ("provider 2".into(), cfg.lyrics.providers.get(1).cloned().unwrap_or_default(), None),
+                6 => ("show title".into(), on_off(l.show_title), None),
+                7 => ("visualizer".into(), on_off(l.visualizer), None),
+                8 => ("context lines".into(), l.context_lines.to_string(), None),
+                9 => ("sync offset (ms)".into(), format!("{:+} (, / .)", l.offset_ms), None),
+                10 => ("provider 1".into(), cfg.lyrics.providers.first().cloned().unwrap_or_default(), None),
+                11 => ("provider 2".into(), cfg.lyrics.providers.get(1).cloned().unwrap_or_default(), None),
                 _ => return None,
             }
         }
@@ -308,10 +310,12 @@ pub fn cycle(cfg: &mut Config, tab: SettingsTab, idx: usize, dir: i32) -> Option
                 3 => l.case = if dir > 0 { l.case.next() } else { prev_case(l.case) },
                 4 => l.whole_lines = !l.whole_lines,
                 5 => l.show_source = !l.show_source,
-                6 => l.context_lines = (l.context_lines as i32 + dir).clamp(0, 20) as u16,
-                7 => l.offset_ms = (l.offset_ms + dir as i64 * 100).clamp(-10_000, 10_000),
-                8 | 9 => {
-                    let i = idx - 8;
+                6 => l.show_title = !l.show_title,
+                7 => l.visualizer = !l.visualizer,
+                8 => l.context_lines = (l.context_lines as i32 + dir).clamp(0, 20) as u16,
+                9 => l.offset_ms = (l.offset_ms + dir as i64 * 100).clamp(-10_000, 10_000),
+                10 | 11 => {
+                    let i = idx - 10;
                     if let Some(p) = l.providers.get_mut(i) {
                         *p = if p == "deezer" { "lrclib" } else { "deezer" }.into();
                     }
@@ -504,11 +508,14 @@ mod tests {
     #[test]
     fn cycling_lyrics_and_audio_settings() {
         let mut cfg = Config::default();
+        assert_eq!(cfg.lyrics.font, LyricsFont::Block);
         assert_eq!(cycle(&mut cfg, SettingsTab::Lyrics, 1, 1), None);
-        assert_eq!(cfg.lyrics.font, LyricsFont::Compact);
+        assert_eq!(cfg.lyrics.font, LyricsFont::Normal);
         assert_eq!(cycle(&mut cfg, SettingsTab::Lyrics, 7, 1), None);
+        assert!(!cfg.lyrics.visualizer);
+        assert_eq!(cycle(&mut cfg, SettingsTab::Lyrics, 9, 1), None);
         assert_eq!(cfg.lyrics.offset_ms, 100);
-        assert_eq!(cycle(&mut cfg, SettingsTab::Lyrics, 8, 1), None);
+        assert_eq!(cycle(&mut cfg, SettingsTab::Lyrics, 10, 1), None);
         assert_eq!(cfg.lyrics.providers.first().map(String::as_str), Some("lrclib"));
         assert_eq!(cycle(&mut cfg, SettingsTab::Audio, 1, 1), None);
         assert_eq!(cfg.audio_quality, AudioQuality::Best);

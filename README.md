@@ -210,13 +210,32 @@ Deezer's official API always returns its fixed 30-second preview; quality settin
 
 Other `config.json` keys: `spotify_client_id`, `oauth_port` (default `8989`), `ytdlp_binary` (optional: set to `yt-dlp` to use one on `PATH`, or an absolute path to your own binary; when `null`, rustify manages its own download), `ytm_search_prefix` (default `ytsearch1`, try `ytmusicsearch1` for YouTube Music-specific search), `dzmedia_url` (default `https://lufts-dzmedia.fly.dev`; set `null` to disable), `volume` (`0.0`–`1.0`).
 
-## Synced lyrics
+## Synced lyrics & visualizer
 
-Press `l` while a track is playing to show time-synced lyrics, inspired by
-[mgtaco/terminal-lyrics](https://github.com/mgtaco/terminal-lyrics). The active
-line is highlighted and, when word timings are available, the current word is
-highlighted too. Lyrics are looked up automatically when a track starts (from
-Spotify title, artist, album, and duration) and cached for the session.
+Press `l` while a track is playing to show full-screen synced lyrics modeled on
+[mgtaco/terminal-lyrics](https://github.com/mgtaco/terminal-lyrics): giant 5x7
+half-block (`▀ ▄ █`) letters showing the current word (or whole line), dim
+context lines, and **cava-style spectrum bars** under the lyrics driven by the
+live decoded PCM via a built-in FFT analyzer (no external cava or audio loopback
+setup required). The source name and song title sit quietly in the bottom
+corners.
+
+Keys while the lyrics view is open:
+
+| Key | Action |
+| --- | --- |
+| `f` | Cycle font: block → compact → mini (plain text) |
+| `c` | Cycle case: lowercase → capitals → as written |
+| `w` | One word at a time ↔ whole lines |
+| `h` | Line style: highlight → reveal → brighten → plain |
+| `v` | Toggle the spectrum visualizer |
+| `s` / `t` | Toggle source / song title in the corners |
+| `,` / `.` / `<` / `>` / `0` | Sync offset −100ms / +100ms / −1s / +1s / reset |
+| `r` | Clear cache and re-fetch lyrics |
+| `space` / `Esc` or `l` | Pause / close |
+
+Lyrics are looked up automatically when a track starts (from Spotify title,
+artist, album, and duration) and cached for the session.
 
 Providers, in priority order (configurable via `lyrics.providers` or the **Lyrics** settings tab):
 - **Deezer via lrcmux** (`api.lrcmux.dev/get`) — word-synced lyrics sourced from Musixmatch/Deezer, matched against track metadata and duration.

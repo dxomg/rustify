@@ -13,6 +13,7 @@ mod sources;
 mod spotify;
 mod theme;
 mod tui;
+mod visualizer;
 
 use clap::{Parser, Subcommand};
 use thiserror::Error;
