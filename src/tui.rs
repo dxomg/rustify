@@ -86,6 +86,8 @@ enum ConfirmAction {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuAction {
+    PlayTrack,
+    AddToQueue,
     Like,
     Unlike,
     AddToPlaylist,
@@ -93,22 +95,18 @@ enum MenuAction {
     SongRadio,
     Artist,
     Album,
+    OpenCollection,
     CreatePlaylist,
     RenamePlaylist,
     DeletePlaylist,
-}
-
-#[derive(Clone)]
-enum Overlay {
-    Text { kind: TextPrompt, value: String },
-    Picker { selected: usize },
-    Confirm { action: ConfirmAction },
-    Menu { selected: usize, items: Vec<MenuAction> },
+    ToggleLyrics,
 }
 
 impl MenuAction {
     fn label(self) -> &'static str {
         match self {
+            Self::PlayTrack => "Play now",
+            Self::AddToQueue => "Add to queue",
             Self::Like => "Like track",
             Self::Unlike => "Remove from Liked Songs",
             Self::AddToPlaylist => "Add track to playlist…",
@@ -116,11 +114,54 @@ impl MenuAction {
             Self::SongRadio => "Start song radio",
             Self::Artist => "Go to artist",
             Self::Album => "Go to album",
+            Self::OpenCollection => "Open",
             Self::CreatePlaylist => "Create new playlist…",
             Self::RenamePlaylist => "Rename playlist…",
             Self::DeletePlaylist => "Delete playlist",
+            Self::ToggleLyrics => "Toggle synced lyrics",
         }
     }
+}
+
+/// Item a context menu was opened on, so actions apply to that exact item
+/// (not merely whatever happens to be selected).
+#[derive(Clone)]
+enum MenuTarget {
+    Track {
+        track: TrackInfo,
+        idx: usize,
+        from_queue: bool,
+        in_current_playlist: bool,
+    },
+    Playlist {
+        name: String,
+        uri: String,
+    },
+    Collection {
+        name: String,
+        uri: String,
+        is_artist: bool,
+    },
+    NowPlaying {
+        track: TrackInfo,
+    },
+}
+
+impl MenuTarget {
+    fn title(&self) -> String {
+        match self {
+            Self::Track { track, .. } | Self::NowPlaying { track } => track.name.clone(),
+            Self::Playlist { name, .. } | Self::Collection { name, .. } => name.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Overlay {
+    Text { kind: TextPrompt, value: String },
+    Picker { selected: usize },
+    Confirm { action: ConfirmAction },
+    Menu { selected: usize, items: Vec<MenuAction>, target: MenuTarget },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -148,6 +189,8 @@ struct LayoutRects {
     nav_menu: [Rect; 6],
     /// Clickable filter/view chips above the center content.
     chips: [Rect; 4],
+    /// Bottom player bar.
+    player_bar: Rect,
     /// Right "Now Playing / Lyrics preview" sidebar.
     right: Rect,
     /// Lyrics preview region inside the right sidebar.
@@ -257,6 +300,7 @@ struct App {
     show_settings: bool,
     settings: SettingsState,
     overlay: Option<Overlay>,
+    picker_track: Option<TrackInfo>,
     lyrics: Option<Lyrics>,
     rects: LayoutRects,
 }
@@ -344,6 +388,7 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         show_settings: false,
         settings: SettingsState::default(),
         overlay: None,
+        picker_track: None,
         lyrics: None,
         rects: LayoutRects::default(),
     };
@@ -697,7 +742,8 @@ impl App {
     }
 
     fn add_track_to_playlist(&mut self, tx: mpsc::UnboundedSender<Msg>, idx: usize) {
-        let (Some(track), Some((pname, uri))) = (self.selected_track(), self.playlists.get(idx).cloned()) else {
+        let track = self.picker_track.take().or_else(|| self.selected_track());
+        let (Some(track), Some((pname, uri))) = (track, self.playlists.get(idx).cloned()) else {
             return;
         };
         self.spawn_spotify(tx, move |sp| async move {
@@ -734,73 +780,280 @@ impl App {
         }
     }
 
-    fn open_menu(&mut self) {
-        let mut items = Vec::new();
-        if let Some(track) = self.selected_track() {
-            if self.liked.contains(&track.uri) {
-                items.push(MenuAction::Unlike);
-            } else {
-                items.push(MenuAction::Like);
+    fn menu_items_for(&self, target: &MenuTarget) -> Vec<MenuAction> {
+        match target {
+            MenuTarget::Track {
+                track,
+                in_current_playlist,
+                ..
+            } => {
+                let mut items = vec![MenuAction::PlayTrack, MenuAction::AddToQueue];
+                items.push(if self.liked.contains(&track.uri) {
+                    MenuAction::Unlike
+                } else {
+                    MenuAction::Like
+                });
+                items.push(MenuAction::AddToPlaylist);
+                if *in_current_playlist {
+                    items.push(MenuAction::RemoveTrack);
+                }
+                items.push(MenuAction::SongRadio);
+                if track.artist_uris.first().is_some() {
+                    items.push(MenuAction::Artist);
+                }
+                if track.album_uri.is_some() {
+                    items.push(MenuAction::Album);
+                }
+                items
             }
-            items.push(MenuAction::AddToPlaylist);
-            if self.current_playlist_uri.is_some() {
-                items.push(MenuAction::RemoveTrack);
+            MenuTarget::Playlist { .. } => vec![
+                MenuAction::OpenCollection,
+                MenuAction::CreatePlaylist,
+                MenuAction::RenamePlaylist,
+                MenuAction::DeletePlaylist,
+            ],
+            MenuTarget::Collection { .. } => vec![MenuAction::OpenCollection],
+            MenuTarget::NowPlaying { track } => {
+                let mut items = vec![MenuAction::ToggleLyrics];
+                items.push(if self.liked.contains(&track.uri) {
+                    MenuAction::Unlike
+                } else {
+                    MenuAction::Like
+                });
+                items.push(MenuAction::SongRadio);
+                if track.artist_uris.first().is_some() {
+                    items.push(MenuAction::Artist);
+                }
+                if track.album_uri.is_some() {
+                    items.push(MenuAction::Album);
+                }
+                items
             }
-            items.push(MenuAction::SongRadio);
-            if track.artist_uris.first().is_some() {
-                items.push(MenuAction::Artist);
-            }
-            if track.album_uri.is_some() {
-                items.push(MenuAction::Album);
-            }
-        } else if matches!(self.view, View::Home | View::Playlists) && self.pane == Pane::List {
-            items.push(MenuAction::CreatePlaylist);
-            items.push(MenuAction::RenamePlaylist);
-            items.push(MenuAction::DeletePlaylist);
-        }
-        if !items.is_empty() {
-            self.overlay = Some(Overlay::Menu { selected: 0, items });
         }
     }
 
-    fn run_menu_action(&mut self, tx: mpsc::UnboundedSender<Msg>, action: MenuAction) {
+    fn open_menu_for(&mut self, target: MenuTarget) {
+        let items = self.menu_items_for(&target);
+        if !items.is_empty() {
+            self.overlay = Some(Overlay::Menu {
+                selected: 0,
+                items,
+                target,
+            });
+        }
+    }
+
+    fn selected_menu_target(&self) -> Option<MenuTarget> {
+        if let Some(track) = self.selected_track() {
+            Some(MenuTarget::Track {
+                track,
+                idx: self.selected(),
+                from_queue: self.pane == Pane::Queue,
+                in_current_playlist: self.current_playlist_uri.is_some(),
+            })
+        } else if matches!(self.view, View::Home | View::Playlists) && self.pane == Pane::List {
+            self.playlists
+                .get(self.selected())
+                .cloned()
+                .map(|(name, uri)| MenuTarget::Playlist { name, uri })
+        } else if self.view == View::Artist && self.artist_tab {
+            self.artist_view
+                .as_ref()
+                .and_then(|v| {
+                    v.albums
+                        .get(self.artist_albums_state.selected().unwrap_or(0))
+                        .cloned()
+                })
+                .map(|(name, uri)| MenuTarget::Collection {
+                    name,
+                    uri,
+                    is_artist: false,
+                })
+        } else if self.view == View::Artists {
+            self.artists
+                .get(self.selected())
+                .cloned()
+                .map(|(name, uri)| MenuTarget::Collection {
+                    name,
+                    uri,
+                    is_artist: true,
+                })
+        } else if self.view == View::Albums {
+            self.albums
+                .get(self.selected())
+                .cloned()
+                .map(|(name, uri)| MenuTarget::Collection {
+                    name,
+                    uri,
+                    is_artist: false,
+                })
+        } else {
+            None
+        }
+    }
+
+    fn open_menu(&mut self) {
+        if let Some(target) = self.selected_menu_target() {
+            self.open_menu_for(target);
+        }
+    }
+
+    fn run_menu_action(
+        &mut self,
+        tx: mpsc::UnboundedSender<Msg>,
+        action: MenuAction,
+        target: MenuTarget,
+    ) {
         self.overlay = None;
+        let target_track = match &target {
+            MenuTarget::Track { track, .. } | MenuTarget::NowPlaying { track } => Some(track.clone()),
+            _ => None,
+        };
         match action {
-            MenuAction::Like | MenuAction::Unlike => self.toggle_like(tx),
+            MenuAction::PlayTrack => {
+                if let MenuTarget::Track {
+                    idx, from_queue, ..
+                } = &target
+                {
+                    let idx = *idx;
+                    if *from_queue {
+                        self.queue_state.select(Some(idx));
+                        self.queue_index = Some(idx);
+                    } else {
+                        self.list_state.select(Some(idx));
+                        self.queue = self.tracks.clone();
+                        self.queue_index = Some(idx);
+                        self.queue_state.select(Some(idx));
+                    }
+                    self.play_current(tx);
+                }
+            }
+            MenuAction::AddToQueue => {
+                if let Some(track) = target_track {
+                    self.queue.push(track.clone());
+                    self.status = format!("Queued: {}", track.name);
+                    if self.queue_index.is_none() {
+                        self.queue_index = Some(0);
+                        self.play_current(tx);
+                    }
+                }
+            }
+            MenuAction::Like | MenuAction::Unlike => {
+                if let Some(track) = target_track {
+                    let liked = action == MenuAction::Like;
+                    if liked {
+                        self.liked.insert(track.uri.clone());
+                    } else {
+                        self.liked.remove(&track.uri);
+                    }
+                    let uris = vec![track.uri.clone()];
+                    self.status = if liked {
+                        format!("Liked “{}”", track.name)
+                    } else {
+                        format!("Removed “{}” from Liked Songs", track.name)
+                    };
+                    self.spawn_spotify(tx, move |sp| async move {
+                        sp.set_liked(&uris, liked).await?;
+                        Ok(format!("{} “{}”", if liked { "Liked" } else { "Unliked" }, track.name))
+                    });
+                }
+            }
             MenuAction::AddToPlaylist => {
-                if self.selected_track().is_some() {
+                if target_track.is_some() {
+                    self.picker_track = target_track;
                     self.overlay = Some(Overlay::Picker { selected: 0 });
                 }
             }
-            MenuAction::RemoveTrack => self.remove_track(tx),
+            MenuAction::RemoveTrack => {
+                if let Some(track) = target_track {
+                    let is_liked_view = self
+                        .current_playlist_uri
+                        .as_deref()
+                        .is_some_and(|u| u.ends_with(":collection"));
+                    if is_liked_view {
+                        self.liked.remove(&track.uri);
+                        let uris = vec![track.uri.clone()];
+                        let name = track.name.clone();
+                        self.spawn_spotify(tx, move |sp| async move {
+                            sp.set_liked(&uris, false).await?;
+                            Ok(format!("Removed “{name}” from Liked Songs"))
+                        });
+                    } else if let Some(uri) = self.current_playlist_uri.clone() {
+                        let name = track.name.clone();
+                        self.spawn_spotify(tx, move |sp| async move {
+                            sp.remove_from_playlist(&uri, &[track.uri.clone()]).await?;
+                            Ok(format!("Removed “{name}” from playlist"))
+                        });
+                    }
+                }
+            }
             MenuAction::SongRadio => {
-                if let Some(track) = self.selected_track() {
+                if let Some(track) = target_track {
                     self.open_radio(tx, track);
                 }
             }
             MenuAction::Artist => {
-                if let Some(uri) = self.selected_track().and_then(|t| t.artist_uris.into_iter().next()) {
+                if let Some(uri) = target_track.and_then(|t| t.artist_uris.into_iter().next()) {
                     self.open_artist(tx, uri);
                 }
             }
             MenuAction::Album => {
-                if let Some(uri) = self.selected_track().and_then(|t| t.album_uri) {
+                if let Some(uri) = target_track.and_then(|t| t.album_uri) {
                     self.open_album(tx, uri);
                 }
             }
+            MenuAction::OpenCollection => match target {
+                MenuTarget::Playlist { name, uri } => {
+                    if let Some(idx) = self.playlists.iter().position(|(n, _)| *n == name) {
+                        self.list_state.select(Some(idx));
+                    }
+                    self.current_playlist_uri = Some(uri.clone());
+                    self.playlist_name = name.clone();
+                    self.view = View::PlaylistTracks;
+                    self.pane = Pane::List;
+                    let spotify = self.spotify.clone();
+                    self.spawn(tx, move || async move {
+                        spotify
+                            .playlist_tracks(&uri)
+                            .await
+                            .map(|tracks| Msg::PlaylistTracks(name, Some(uri), tracks))
+                            .map_err(|e| format!("playlist: {e}"))
+                    });
+                }
+                MenuTarget::Collection { uri, is_artist, .. } => {
+                    if is_artist {
+                        self.open_artist(tx, uri);
+                    } else {
+                        self.open_album(tx, uri);
+                    }
+                }
+                _ => {}
+            },
             MenuAction::CreatePlaylist => {
-                self.overlay = Some(Overlay::Text { kind: TextPrompt::CreatePlaylist, value: String::new() });
+                self.overlay = Some(Overlay::Text {
+                    kind: TextPrompt::CreatePlaylist,
+                    value: String::new(),
+                });
             }
             MenuAction::RenamePlaylist => {
-                let name = self.playlists.get(self.selected()).map(|(n, _)| n.clone()).unwrap_or_default();
-                self.overlay = Some(Overlay::Text { kind: TextPrompt::RenamePlaylist, value: name });
+                let name = match &target {
+                    MenuTarget::Playlist { name, .. } => name.clone(),
+                    _ => String::new(),
+                };
+                self.overlay = Some(Overlay::Text {
+                    kind: TextPrompt::RenamePlaylist,
+                    value: name,
+                });
             }
             MenuAction::DeletePlaylist => {
-                if let Some((name, uri)) = self.playlists.get(self.selected()).cloned() {
+                if let MenuTarget::Playlist { name, uri } = target {
                     self.overlay = Some(Overlay::Confirm {
                         action: ConfirmAction::DeletePlaylist { name, uri },
                     });
                 }
+            }
+            MenuAction::ToggleLyrics => {
+                self.show_lyrics = !self.show_lyrics;
             }
         }
     }
@@ -967,6 +1220,86 @@ impl App {
         }
     }
 
+    /// Resolve the item under the cursor for right-click context menus.
+    fn target_at(&self, col: u16, row: u16) -> Option<MenuTarget> {
+        let r = &self.rects;
+        if r.contains(r.nav_list, col, row) {
+            let idx = list_index_at(r.nav_list, self.nav_state.offset(), row, self.playlists.len())?;
+            let (name, uri) = self.playlists.get(idx)?.clone();
+            return Some(MenuTarget::Playlist { name, uri });
+        }
+        if r.contains(r.home_grid, col, row) && self.pane != Pane::Queue {
+            let idx = grid_index_at(
+                r.home_grid,
+                col,
+                row,
+                self.playlists.len(),
+                App::home_grid_columns(r.home_grid.width),
+                4,
+            )?;
+            let (name, uri) = self.playlists.get(idx)?.clone();
+            return Some(MenuTarget::Playlist { name, uri });
+        }
+        if r.contains(r.main_rows, col, row) {
+            if self.pane == Pane::Queue {
+                let idx =
+                    list_index_at(r.main_rows, self.queue_state.offset(), row, self.queue.len())?;
+                let track = self.queue.get(idx)?.clone();
+                return Some(MenuTarget::Track {
+                    track,
+                    idx,
+                    from_queue: true,
+                    in_current_playlist: false,
+                });
+            }
+            if self.view == View::Artist && self.artist_tab {
+                let items = &self.artist_view.as_ref()?.albums;
+                let idx = list_index_at(
+                    r.main_rows,
+                    self.artist_albums_state.offset(),
+                    row,
+                    items.len(),
+                )?;
+                let (name, uri) = items.get(idx)?.clone();
+                return Some(MenuTarget::Collection {
+                    name,
+                    uri,
+                    is_artist: false,
+                });
+            }
+            let (items, is_artist): (&[(String, String)], bool) = match self.view {
+                View::Artists => (&self.artists, true),
+                View::Albums => (&self.albums, false),
+                _ => (&[], false),
+            };
+            if !items.is_empty() {
+                let idx = list_index_at(r.main_rows, self.list_state.offset(), row, items.len())?;
+                let (name, uri) = items.get(idx)?.clone();
+                return Some(MenuTarget::Collection {
+                    name,
+                    uri,
+                    is_artist,
+                });
+            }
+            let idx = list_index_at(r.main_rows, self.list_state.offset(), row, self.tracks.len())?;
+            let track = self.tracks.get(idx)?.clone();
+            return Some(MenuTarget::Track {
+                track,
+                idx,
+                from_queue: false,
+                in_current_playlist: self.current_playlist_uri.is_some(),
+            });
+        }
+        if (r.contains(r.right, col, row) || r.contains(r.player_bar, col, row))
+            && self.now_playing.is_some()
+        {
+            return Some(MenuTarget::NowPlaying {
+                track: self.now_playing.clone()?,
+            });
+        }
+        None
+    }
+
     fn handle_mouse(&mut self, me: MouseEvent, tx: mpsc::UnboundedSender<Msg>) {
         if self.show_help {
             if me.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -988,6 +1321,14 @@ impl App {
             return;
         }
         let (col, row) = (me.column, me.row);
+        if me.kind == MouseEventKind::Down(MouseButton::Right) {
+            if self.overlay.is_some() {
+                self.overlay = None;
+            } else if let Some(target) = self.target_at(col, row) {
+                self.open_menu_for(target);
+            }
+            return;
+        }
         if self.overlay.is_some() {
             // Overlay rows are rendered inside a centered popup; map clicks there.
             if let MouseEventKind::Down(MouseButton::Left) = me.kind {
@@ -1007,9 +1348,9 @@ impl App {
                 };
                 if let Some(idx) = list_index_at(inner, 0, row, len) {
                     match self.overlay.take() {
-                        Some(Overlay::Menu { items, .. }) => {
+                        Some(Overlay::Menu { items, target, .. }) => {
                             if let Some(action) = items.get(idx).copied() {
-                                self.run_menu_action(tx, action);
+                                self.run_menu_action(tx, action, target);
                             }
                         }
                         Some(Overlay::Picker { .. }) => self.add_track_to_playlist(tx, idx),
@@ -1607,22 +1948,26 @@ impl App {
                 }
                 _ => self.overlay = Some(Overlay::Confirm { action }),
             },
-            Overlay::Menu { selected, items } => match key.code {
+            Overlay::Menu { selected, items, target } => match key.code {
                 KeyCode::Esc => self.status = "Cancelled".into(),
                 KeyCode::Down | KeyCode::Char('j') => {
                     let next = (selected + 1).min(items.len().saturating_sub(1));
-                    self.overlay = Some(Overlay::Menu { selected: next, items });
+                    self.overlay = Some(Overlay::Menu { selected: next, items, target });
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
-                    self.overlay = Some(Overlay::Menu { selected: selected.saturating_sub(1), items });
+                    self.overlay = Some(Overlay::Menu {
+                        selected: selected.saturating_sub(1),
+                        items,
+                        target,
+                    });
                 }
                 KeyCode::Enter => {
                     let action = items.get(selected).copied();
                     if let Some(action) = action {
-                        self.run_menu_action(tx, action);
+                        self.run_menu_action(tx, action, target);
                     }
                 }
-                _ => self.overlay = Some(Overlay::Menu { selected, items }),
+                _ => self.overlay = Some(Overlay::Menu { selected, items, target }),
             },
         }
     }
@@ -1905,6 +2250,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     draw_nav(f, app, cols[0]);
     draw_main(f, app, cols[1]);
     draw_right_sidebar(f, app, cols[2]);
+    app.rects.player_bar = chunks[1];
     draw_player_bar(f, app, chunks[1]);
 
     if show_status || show_hint {
@@ -3094,10 +3440,11 @@ fn draw_overlay(f: &mut Frame, app: &App, overlay: &Overlay) {
                 .highlight_symbol("> ");
             f.render_stateful_widget(list, rows, &mut state);
         }
-        Overlay::Menu { selected, items } => {
+        Overlay::Menu { selected, items, target } => {
+            let title = format!(" Actions — {} ", truncate(&target.title(), 40));
             f.render_widget(
                 Paragraph::new(Line::from(Span::styled(
-                    " Actions ",
+                    title,
                     Style::default().fg(colors.accent),
                 ))),
                 inner,

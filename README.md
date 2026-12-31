@@ -154,6 +154,7 @@ Every key above (except the built-in `j`/`k` aliases) can be rebound in the
 | Click or drag the volume bar | Set playback volume |
 | Click the right sidebar | Open the full-screen lyrics view |
 | Click or drag the progress bar | Seek within the current track |
+| Right-click a track / card / library row / player bar | Open a context menu with actions for that item (play, like, queue, radio, artist, album, playlist management) |
 | Click anywhere | Close the help overlay or lyrics view |
 
 Source strategies:
