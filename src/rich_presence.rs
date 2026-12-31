@@ -1,5 +1,4 @@
 use std::{
-    fs::OpenOptions,
     io::{Read, Write},
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -186,7 +185,7 @@ impl DiscordIpc {
 
     #[cfg(windows)]
     fn open_pipe(index: u8) -> std::io::Result<std::fs::File> {
-        OpenOptions::new()
+        std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(format!(r"\\.\pipe\discord-ipc-{index}"))

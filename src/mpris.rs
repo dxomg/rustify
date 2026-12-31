@@ -76,6 +76,7 @@ impl PartialEq for MediaState {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use std::collections::HashMap;
     use zbus::{Connection, interface, zvariant::OwnedValue};
 
     static BUS: std::sync::OnceLock<Mutex<Option<(Connection, Arc<Mutex<MediaState>>)>>> =
@@ -93,13 +94,15 @@ mod linux {
             tx,
             state: state.clone(),
         };
-        match zbus::connection::Builder::session()
-            .and_then(|b| b.name("org.mpris.MediaPlayer2.rustify"))
-            .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", MprisRoot))
-            .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", player))
-            .and_then(|b| b.build())
-            .await
-        {
+        let result = async {
+            let builder = zbus::connection::Builder::session()?
+                .name("org.mpris.MediaPlayer2.rustify")?
+                .serve_at("/org/mpris/MediaPlayer2", MprisRoot)?
+                .serve_at("/org/mpris/MediaPlayer2", player)?;
+            builder.build().await
+        }
+        .await;
+        match result {
             Ok(conn) => {
                 *bus().lock().unwrap() = Some((conn, state));
                 log::info!("MPRIS2 registered as org.mpris.MediaPlayer2.rustify");
@@ -113,11 +116,10 @@ mod linux {
             return;
         };
         tokio::spawn(async move {
-            use std::collections::HashMap;
             use zbus::zvariant::Value;
 
             let mut changed: HashMap<&str, Value<'_>> = HashMap::new();
-            let metadata = {
+            let metadata: HashMap<&str, Value<'_>> = {
                 let s = state.lock().unwrap();
                 changed.insert("PlaybackStatus", Value::from(s.status));
                 changed.insert("Position", Value::from(s.position_us));
@@ -127,7 +129,7 @@ mod linux {
                 } else {
                     "/org/mpris/MediaPlayer2/rustify/current"
                 };
-                let mut map = HashMap::new();
+                let mut map: HashMap<&str, Value<'_>> = HashMap::new();
                 map.insert(
                     "mpris:trackid".into(),
                     Value::from(zbus::zvariant::ObjectPath::try_from(id).unwrap()),
@@ -232,9 +234,8 @@ mod linux {
         }
         #[zbus(property)]
         fn metadata(&self) -> HashMap<String, OwnedValue> {
-            use std::collections::HashMap;
             let s = self.state.lock().unwrap();
-            let mut map = HashMap::new();
+            let mut map: HashMap<String, OwnedValue> = HashMap::new();
             let id = if s.title.is_empty() {
                 "/org/mpris/MediaPlayer2/TrackList/NoTrack"
             } else {
