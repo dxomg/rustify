@@ -185,7 +185,7 @@ fn row(cfg: &Config, tab: SettingsTab, idx: usize) -> Option<(String, String, Op
             _ => return None,
         },
         SettingsTab::Ui => match idx {
-            0 => ("list width".into(), format!("{}%", cfg.ui.layout_split), None),
+            0 => ("main area width".into(), format!("{}%", cfg.ui.layout_split), None),
             1 => ("mouse support".into(), on_off(cfg.ui.mouse), None),
             2 => ("status bar".into(), on_off(cfg.ui.show_status_bar), None),
             3 => ("help hint".into(), on_off(cfg.ui.show_help_hint), None),
@@ -288,7 +288,7 @@ pub fn cycle(cfg: &mut Config, tab: SettingsTab, idx: usize, dir: i32) -> Option
         SettingsTab::Ui => {
             let u = &mut cfg.ui;
             match idx {
-                0 => u.layout_split = (u.layout_split as i32 + dir * 5).clamp(20, 80) as u16,
+                0 => u.layout_split = (u.layout_split as i32 + dir * 5).clamp(40, 85) as u16,
                 1 => u.mouse = !u.mouse,
                 2 => u.show_status_bar = !u.show_status_bar,
                 3 => u.show_help_hint = !u.show_help_hint,

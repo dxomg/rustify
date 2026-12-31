@@ -61,26 +61,35 @@ Other utility commands: `rustify logout`, `rustify whoami`, `rustify config`.
 
 ## TUI layout
 
+Inspired by the Spotify desktop app: a narrow left navigation/library rail, a
+wide center home/search/track pane, a right "Now Playing + Lyrics preview"
+sidebar, and a full-width bottom player bar.
+
 ```
- rustify   Spotify metadata ▸ Deezer / YouTube Music       [source: Auto]
-┌─────────────────────────────────────────┬──────────────────────────┐
-│ Playlists (2)                           │ Queue (3)                │
-│ ▸ 1. Liked Songs                        │ ▶ Song — Artist          │
-│   2. OLD SCHOOL Radio                   │   Next Song — Artist     │
-│                                         │                          │
-└─────────────────────────────────────────┴──────────────────────────┘
-┌ Search (press / to type) ───────────────────────────────────────────┐
-│ ❯ daft punk                                                          │
-└──────────────────────────────────────────────────────────────────────┘
-┌ Now Playing ─────────────────────────────────────────────────────────┐
-│ ▶ Around the World — Daft Punk   [Deezer 30s preview (official API)] │
-│ ██████████░░░░░░░░░░░  00:17/07:09  vol 85%                         │
-└──────────────────────────────────────────────────────────────────────┘
- Loading 2 playlist(s) — / to search   |   ? help   q quit
+┌────────────┬──────────────────────────────────────────┬────────────────┐
+│ rustify ♪  │ ⌕ What do you want to play?       (/)     │ ┌ Now Playing ┐ │
+│ h   Home   ├──────────────────────────────────────────┤ │  block text  │ │
+│ /   Search │ All  Music  Playlists  Queue             │ │  cover art   │ │
+│ 2   Playli │ Good evening — Quick access              │ │ Track Name   │ │
+│ 3   Queue  │ ┌──────────┐ ┌──────────┐ ┌──────────┐   │ │ Artist       │ │
+├────────────┤ │♥ Liked   │ │♫ Radio   │ │♫ Mix     │   │ └──────────────┘ │
+│ Library    │ └──────────┘ └──────────┘ └──────────┘   │ ┌ Lyrics prev ┐ │
+│ ▸ ♥ Liked  │ ┌──────────┐ ┌──────────┐ ┌──────────┐   │ │ Active line  │ │
+│   ♫ Radio  │ │♫ Playlist│ │♫ Mix     │ │♫ Hits    │   │ │ Next line    │ │
+│   ♫ Mix    │ └──────────┘ └──────────┘ └──────────┘   │ └──────────────┘ │
+└────────────┴──────────────────────────────────────────┴────────────────┘
+┌───────────────────────────────────────────────────────────────────────┐
+│ ▶ Track — Artist                 [ ⏮ ]  [ ⏸ ]  [ ⏭ ]  auto/high  vol  │
+│ ███████████████████░░░░░░░░░░░░░░░░░   01:35 / 03:12                  │
+└───────────────────────────────────────────────────────────────────────┘
+  Status message   |   S settings   l lyrics   ? help
 ```
 
-**Liked Songs** is always listed first, followed by playlists from your Spotify
-rootlist. Selecting either loads its tracks with full metadata.
+The Home view shows a quick-access grid of your playlists plus a tips card;
+press `Enter` or double-click a card to open it. **Liked Songs** is always
+listed first, followed by playlists from your Spotify rootlist. The right
+sidebar shows block-letter "cover art", track info, and a live synced lyrics
+preview (click it or press `l` to expand to full-screen lyrics).
 
 ## Keybindings
 
@@ -89,7 +98,7 @@ rootlist. Selecting either loads its tracks with full metadata.
 | `/` | Focus Spotify search input (`Enter` searches, `Esc` cancels) |
 | `Enter` | Play selected track, or open selected playlist / Liked Songs |
 | `a` | Append selected track to the queue |
-| `1` / `2` / `3` | Search results / Playlists / Queue |
+| `h` / `1` / `2` / `3` | Home / Search results / Playlists / Queue |
 | `Tab` | Switch pane focus between list and queue |
 | `j`/`k` or `↑`/`↓` | Move selection |
 | `Space` | Pause / resume |
@@ -110,11 +119,12 @@ Every key above (except the built-in `j`/`k` aliases) can be rebound in the
 
 | Action | Effect |
 | --- | --- |
-| Click a row | Select the item (left list or queue) |
-| Double-click a row | Play the track / open the playlist |
+| Click a row or Home card | Select the item (nav rail, center list, or quick-access grid) |
+| Double-click a row or card | Play the track / open the playlist |
 | Scroll wheel | Move selection in the hovered pane |
 | Click the search box | Focus search input and type |
-| Click the Now Playing line | Pause / resume |
+| Click the transport buttons | Restart / pause-resume / next track |
+| Click the right sidebar | Open the full-screen lyrics view |
 | Click or drag the progress bar | Seek within the current track |
 | Click anywhere | Close the help overlay or lyrics view |
 
@@ -216,7 +226,7 @@ is applied live and saved to `config.json` automatically.
 | Theme | 8 presets (`default`, `dracula`, `nord`, `gruvbox`, `tokyo-night`, `solarized`, `rose-pine`, `monochrome`) plus per-slot `#rrggbb` overrides (`accent`, `highlight`, `info`, `fg`, `muted`, `dim`, `error`, `bar_bg`) and reset |
 | Lyrics | Enable/disable, font, line style, case, whole-line mode, source label, context lines, sync offset, provider order |
 | Audio | Default source, audio quality, volume, auto-advance, dzmedia URL, yt-dlp format, YTM search prefix |
-| UI | List/queue split percentage (`20`–`80`), mouse support, status bar, help hint |
+| UI | Main area width percentage (`40`–`85`), mouse support, status bar, help hint |
 | Keys | Rebind any action; press a key while the row is selected, `Esc` to cancel |
 
 The same fields live under `theme`, `lyrics`, `ui`, `keys`, and top-level audio

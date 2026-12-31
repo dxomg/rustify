@@ -16,7 +16,7 @@ use crossterm::{
 use ratatui::{
     backend::CrosstermBackend,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph},
     Frame, Terminal,
@@ -51,6 +51,7 @@ enum Msg {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
+    Home,
     Search,
     Playlists,
     PlaylistTracks,
@@ -65,17 +66,53 @@ enum Pane {
 /// Screen regions recorded during rendering, used to map mouse coordinates.
 #[derive(Clone, Copy, Default)]
 struct LayoutRects {
-    list: Rect,
-    queue: Rect,
+    /// Left library/nav rail outer area.
+    nav: Rect,
+    /// Scrollable playlist list inside the nav rail.
+    nav_list: Rect,
+    /// Center content area (below the search bar).
+    main: Rect,
+    /// Inner list/grid area inside the center pane.
+    main_list: Rect,
+    /// Right "Now Playing / Lyrics preview" sidebar.
+    right: Rect,
+    /// Lyrics preview region inside the right sidebar.
+    lyrics_preview: Rect,
     search: Rect,
-    now_playing: Rect,
     gauge: Rect,
+    btn_prev: Rect,
+    btn_play: Rect,
+    btn_next: Rect,
 }
 
 impl LayoutRects {
     fn contains(&self, r: Rect, col: u16, row: u16) -> bool {
         col >= r.x && col < r.x.saturating_add(r.width) && row >= r.y && row < r.y.saturating_add(r.height)
     }
+}
+
+/// Index of a card in a 2D quick-access grid, or `None` outside the grid.
+fn grid_index_at(
+    area: Rect,
+    col: u16,
+    row: u16,
+    len: usize,
+    columns: usize,
+    card_height: u16,
+) -> Option<usize> {
+    if len == 0 || columns == 0 || card_height == 0 || !in_row(area, row) {
+        return None;
+    }
+    if col < area.x || col >= area.x.saturating_add(area.width) {
+        return None;
+    }
+    let rel_row = row.saturating_sub(area.y) as usize;
+    let rel_col = (col.saturating_sub(area.x)) as usize;
+    let card_w = (area.width / columns as u16).max(1);
+    let card_col = (rel_col / card_w as usize).min(columns - 1);
+    let card_row = rel_row / card_height as usize;
+    let idx = card_row * columns + card_col;
+    (idx < len).then_some(idx)
 }
 
 fn in_row(area: Rect, row: u16) -> bool {
@@ -115,6 +152,7 @@ struct App {
     tracks: Vec<TrackInfo>,
     playlists: Vec<(String, String)>,
     list_state: ListState,
+    nav_state: ListState,
     queue_state: ListState,
     queue: Vec<TrackInfo>,
     queue_index: Option<usize>,
@@ -183,7 +221,7 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         colors,
         spotify,
         http,
-        view: View::Playlists,
+        view: View::Home,
         playlist_name: String::new(),
         pane: Pane::List,
         input: String::new(),
@@ -191,6 +229,7 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         tracks: Vec::new(),
         playlists: Vec::new(),
         list_state,
+        nav_state: ListState::default(),
         queue_state: ListState::default(),
         queue: Vec::new(),
         queue_index: None,
@@ -298,8 +337,8 @@ impl App {
         });
     }
 
-    fn open_playlist(&mut self, tx: mpsc::UnboundedSender<Msg>) {
-        let Some((name, uri)) = self.playlists.get(self.selected()).cloned() else {
+    fn open_playlist_index(&mut self, tx: mpsc::UnboundedSender<Msg>, idx: usize) {
+        let Some((name, uri)) = self.playlists.get(idx).cloned() else {
             return;
         };
         self.view = View::PlaylistTracks;
@@ -313,6 +352,11 @@ impl App {
                 .map(|tracks| Msg::PlaylistTracks(name, tracks))
                 .map_err(|e| format!("playlist: {e}"))
         });
+    }
+
+    fn open_playlist(&mut self, tx: mpsc::UnboundedSender<Msg>) {
+        let idx = self.selected();
+        self.open_playlist_index(tx, idx);
     }
 
     fn play_current(&mut self, tx: mpsc::UnboundedSender<Msg>) {
@@ -385,7 +429,7 @@ impl App {
         let (len, state) = match self.pane {
             Pane::List => (
                 match self.view {
-                    View::Playlists => self.playlists.len(),
+                    View::Home | View::Playlists => self.playlists.len(),
                     _ => self.tracks.len(),
                 },
                 &mut self.list_state,
@@ -408,7 +452,7 @@ impl App {
                 self.play_current(tx);
             }
             Pane::List => match self.view {
-                View::Playlists => self.open_playlist(tx),
+                View::Home | View::Playlists => self.open_playlist(tx),
                 _ => {
                     if self.tracks.is_empty() {
                         return;
@@ -466,65 +510,117 @@ impl App {
             return;
         }
         let (col, row) = (me.column, me.row);
-        let in_list = self.rects.contains(self.rects.list, col, row);
-        let in_queue = self.rects.contains(self.rects.queue, col, row);
-        let in_search = self.rects.contains(self.rects.search, col, row);
-        let in_np = self.rects.contains(self.rects.now_playing, col, row);
-        let in_gauge = self.rects.contains(self.rects.gauge, col, row);
+        let r = &self.rects;
+        let in_nav_list = r.contains(r.nav_list, col, row);
+        let in_main_list = r.contains(r.main_list, col, row);
+        let in_search = r.contains(r.search, col, row);
+        let in_lyrics = r.contains(r.lyrics_preview, col, row);
+        let in_gauge = r.contains(r.gauge, col, row);
 
         match me.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                let delta = if me.kind == MouseEventKind::ScrollUp {
-                    -1
-                } else {
-                    1
-                };
-                if in_queue {
+                let delta = if me.kind == MouseEventKind::ScrollUp { -1 } else { 1 };
+                if in_nav_list {
+                    let len = self.playlists.len();
+                    if len > 0 {
+                        let cur = self.nav_state.selected().unwrap_or(0) as isize;
+                        let next = (cur + delta).clamp(0, len as isize - 1) as usize;
+                        self.nav_state.select(Some(next));
+                    }
+                } else if in_search || in_gauge {
+                    // no scroll action
+                } else if self.pane == Pane::Queue {
                     self.pane = Pane::Queue;
-                } else if in_list || !in_search && !in_np && !in_gauge {
+                    self.move_selection(delta);
+                } else {
                     self.pane = Pane::List;
+                    self.move_selection(delta);
                 }
-                self.move_selection(delta);
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if in_search {
                     self.editing = true;
-                    self.pane = Pane::List;
                     return;
                 }
                 if in_gauge {
                     self.seek_to_column(col);
                     return;
                 }
-                if in_np {
+                if r.contains(r.btn_prev, col, row) {
+                    self.player.seek(Duration::ZERO);
+                    self.status = "Restarted".into();
+                    return;
+                }
+                if r.contains(r.btn_play, col, row) {
                     self.toggle_pause();
                     return;
                 }
-                if in_list {
-                    self.pane = Pane::List;
-                    let len = match self.view {
-                        View::Playlists => self.playlists.len(),
-                        _ => self.tracks.len(),
-                    };
-                    if let Some(idx) =
-                        list_index_at(self.rects.list, self.list_state.offset(), row, len)
-                    {
-                        self.list_state.select(Some(idx));
+                if r.contains(r.btn_next, col, row) {
+                    self.play_next(tx);
+                    return;
+                }
+                if in_lyrics || r.contains(r.right, col, row) {
+                    if self.now_playing.is_some() {
+                        self.show_lyrics = true;
+                    }
+                    return;
+                }
+                if in_nav_list {
+                    if let Some(idx) = list_index_at(
+                        self.rects.nav_list,
+                        self.nav_state.offset(),
+                        row,
+                        self.playlists.len(),
+                    ) {
+                        self.nav_state.select(Some(idx));
                         if self.is_double_click(col, row) {
-                            self.activate(tx);
+                            self.open_playlist_index(tx, idx);
                         }
                     }
-                } else if in_queue {
-                    self.pane = Pane::Queue;
-                    if let Some(idx) = list_index_at(
-                        self.rects.queue,
-                        self.queue_state.offset(),
-                        row,
-                        self.queue.len(),
-                    ) {
-                        self.queue_state.select(Some(idx));
-                        if self.is_double_click(col, row) {
-                            self.activate(tx);
+                    return;
+                }
+                if in_main_list {
+                    if self.pane == Pane::Queue {
+                        self.pane = Pane::Queue;
+                        if let Some(idx) = list_index_at(
+                            self.rects.main_list,
+                            self.queue_state.offset(),
+                            row,
+                            self.queue.len(),
+                        ) {
+                            self.queue_state.select(Some(idx));
+                            if self.is_double_click(col, row) {
+                                self.activate(tx);
+                            }
+                        }
+                    } else {
+                        self.pane = Pane::List;
+                        let idx = if self.view == View::Home {
+                            grid_index_at(
+                                self.rects.main_list,
+                                col,
+                                row,
+                                self.playlists.len(),
+                                self.home_grid_columns(),
+                                4,
+                            )
+                        } else {
+                            let len = match self.view {
+                                View::Home | View::Playlists => self.playlists.len(),
+                                _ => self.tracks.len(),
+                            };
+                            list_index_at(
+                                self.rects.main_list,
+                                self.list_state.offset(),
+                                row,
+                                len,
+                            )
+                        };
+                        if let Some(idx) = idx {
+                            self.list_state.select(Some(idx));
+                            if self.is_double_click(col, row) {
+                                self.activate(tx);
+                            }
                         }
                     }
                 }
@@ -534,6 +630,10 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn home_grid_columns(&self) -> usize {
+        if self.rects.main_list.width >= 64 { 3 } else { 2 }
     }
 
     fn seek_to_column(&mut self, col: u16) {
@@ -585,6 +685,7 @@ impl App {
                 self.loading = false;
                 self.playlists = playlists;
                 self.list_state.select(Some(0));
+                self.nav_state.select(Some(0));
                 self.status = format!("{} playlist(s) — {} to search", self.playlists.len(), self.cfg.keys.search);
             }
             Msg::PlaylistTracks(name, tracks) => {
@@ -815,6 +916,11 @@ impl App {
             Some(Action::Quit) => self.should_quit = true,
             Some(Action::ToggleHelp) => self.show_help = true,
             Some(Action::Search) => self.editing = true,
+            Some(Action::ViewHome) => {
+                self.view = View::Home;
+                self.pane = Pane::List;
+                self.status = "Home".into();
+            }
             Some(Action::ViewSearch) => {
                 self.view = View::Search;
                 self.pane = Pane::List;
@@ -839,7 +945,7 @@ impl App {
             Some(Action::Up) => self.move_selection(-1),
             Some(Action::Enter) => self.activate(tx),
             Some(Action::QueueAdd) => {
-                if self.pane == Pane::List && self.view != View::Playlists {
+                if self.pane == Pane::List && matches!(self.view, View::Search | View::PlaylistTracks) {
                     if let Some(track) = self.tracks.get(self.selected()).cloned() {
                         self.queue.push(track.clone());
                         self.status = format!("Queued: {}", track.name);
@@ -924,7 +1030,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     let show_status = app.cfg.ui.show_status_bar;
     let show_hint = app.cfg.ui.show_help_hint;
 
-    let mut constraints = vec![Constraint::Length(1), Constraint::Min(4), Constraint::Length(3), Constraint::Length(4)];
+    let mut constraints = vec![Constraint::Min(6), Constraint::Length(5)];
     if show_status || show_hint {
         constraints.push(Constraint::Length(1));
     }
@@ -933,71 +1039,27 @@ fn draw(f: &mut Frame, app: &mut App) {
         .constraints(constraints)
         .split(f.area());
 
-    // Header
-    let header = Line::from(vec![
-        Span::styled(
-            " rustify ",
-            Style::default()
-                .fg(colors.on_accent)
-                .bg(colors.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("  Spotify metadata ▸ Deezer / YouTube Music", Style::default().fg(colors.fg)),
-        Span::styled(
-            format!(
-                "   [source: {} | quality: {}]",
-                app.cfg.source, app.cfg.audio_quality
-            ),
-            Style::default().fg(colors.info),
-        ),
-    ]);
-    f.render_widget(Paragraph::new(header), chunks[0]);
-
-    // Main panes
-    let split = app.cfg.ui.layout_split.clamp(20, 80);
-    let panes = Layout::default()
+    // Spotify-like three-column body: left library rail, main area, right sidebar.
+    let main_pct = app.cfg.ui.layout_split.clamp(40, 85);
+    let nav_pct = ((100 - main_pct) * 55 / 100).max(10);
+    let right_pct = 100 - main_pct - nav_pct;
+    let cols = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(split), Constraint::Percentage(100 - split)])
-        .split(chunks[1]);
-    app.rects.list = Block::default().borders(Borders::ALL).inner(panes[0]);
-    app.rects.queue = Block::default().borders(Borders::ALL).inner(panes[1]);
-    app.rects.search = Block::default().borders(Borders::ALL).inner(chunks[2]);
-    draw_list(f, app, panes[0]);
-    draw_queue(f, app, panes[1]);
+        .constraints([
+            Constraint::Percentage(nav_pct),
+            Constraint::Percentage(main_pct),
+            Constraint::Percentage(right_pct),
+        ])
+        .split(chunks[0]);
+    app.rects.nav = cols[0];
+    app.rects.main = cols[1];
+    app.rects.right = cols[2];
 
-    // Search input
-    let input_style = if app.editing {
-        Style::default().fg(colors.info).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(colors.dim)
-    };
-    let search_key = app.cfg.keys.search.clone();
-    let title = if app.editing {
-        " Search Spotify (Enter to search, Esc to cancel) "
-    } else {
-        " Search "
-    };
-    let search = Paragraph::new(Line::from(vec![
-        Span::styled("❯ ", input_style),
-        Span::styled(&app.input, Style::default().fg(colors.fg)),
-        if app.editing {
-            Span::styled("█", Style::default().fg(colors.info))
-        } else {
-            Span::raw("")
-        },
-        if app.editing {
-            Span::raw("")
-        } else {
-            Span::styled(format!("   press {search_key} to type"), Style::default().fg(colors.dim))
-        },
-    ]))
-    .block(Block::default().borders(Borders::ALL).title(title));
-    f.render_widget(search, chunks[2]);
+    draw_nav(f, app, cols[0]);
+    draw_main(f, app, cols[1]);
+    draw_right_sidebar(f, app, cols[2]);
+    draw_player_bar(f, app, chunks[1]);
 
-    // Now playing
-    draw_now_playing(f, app, chunks[3]);
-
-    // Status / hints
     if show_status || show_hint {
         let hints = if app.loading {
             "Loading…".to_string()
@@ -1005,14 +1067,17 @@ fn draw(f: &mut Frame, app: &mut App) {
             app.status.clone()
         };
         let text = if show_hint {
-            format!(" {}   |   {} settings   {} lyrics   {} help", hints, app.cfg.keys.settings, app.cfg.keys.toggle_lyrics, app.cfg.keys.toggle_help)
+            format!(
+                " {}   |   {} settings   {} lyrics   {} help",
+                hints, app.cfg.keys.settings, app.cfg.keys.toggle_lyrics, app.cfg.keys.toggle_help
+            )
         } else {
             format!(" {hints}")
         };
         let status_color = if app.status_error { colors.error } else { colors.info };
         f.render_widget(
             Paragraph::new(Line::from(Span::styled(text, Style::default().fg(status_color)))),
-            chunks[4],
+            chunks[2],
         );
     }
 
@@ -1023,6 +1088,565 @@ fn draw(f: &mut Frame, app: &mut App) {
     } else if app.show_help {
         draw_help(f, app);
     }
+}
+
+/// Left rail: brand + navigation shortcuts + scrollable playlist library.
+fn draw_nav(f: &mut Frame, app: &mut App, area: Rect) {
+    let colors = app.colors.clone();
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(8), Constraint::Min(3)])
+        .split(area);
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            " rustify ",
+            Style::default()
+                .fg(colors.on_accent)
+                .bg(colors.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" ♪", Style::default().fg(colors.accent)),
+    ])];
+    let nav_items: [(Option<View>, String, &str); 4] = [
+        (Some(View::Home), app.cfg.keys.view_home.clone(), "Home"),
+        (Some(View::Search), app.cfg.keys.search.clone(), "Search"),
+        (Some(View::Playlists), app.cfg.keys.view_playlists.clone(), "Playlists"),
+        (None, app.cfg.keys.view_queue.clone(), "Queue"),
+    ];
+    for (view, key, label) in nav_items {
+        let active = match view {
+            Some(v) => app.pane == Pane::List && app.view == v,
+            None => app.pane == Pane::Queue,
+        };
+        let style = if active {
+            Style::default().fg(colors.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(colors.muted)
+        };
+        let key = crate::config::parse_key(&key)
+            .map(crate::config::key_name)
+            .unwrap_or(key);
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {key:<6}"), Style::default().fg(colors.dim)),
+            Span::styled(label, style),
+        ]));
+    }
+    f.render_widget(
+        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" Nav ")),
+        parts[0],
+    );
+
+    let lib_block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" Library ({}) ", app.playlists.len()));
+    let lib_inner = lib_block.inner(parts[1]);
+    app.rects.nav_list = lib_inner;
+    let items: Vec<ListItem> = app
+        .playlists
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| {
+            let cover = if i == 0 { "♥" } else { "♫" };
+            let playing = app.playlist_name.eq(name) && app.now_playing.is_some();
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!(" {cover} "),
+                    Style::default().fg(if i == 0 { colors.highlight } else { colors.accent }),
+                ),
+                Span::styled(
+                    truncate(name, lib_inner.width.saturating_sub(6) as usize),
+                    Style::default().fg(if playing { colors.accent } else { colors.fg }),
+                ),
+            ]))
+        })
+        .collect();
+    let list = List::new(items)
+        .block(lib_block)
+        .highlight_style(Style::default().bg(colors.bar_bg).add_modifier(Modifier::BOLD))
+        .highlight_symbol("▸");
+    f.render_stateful_widget(list, parts[1], &mut app.nav_state);
+}
+
+/// Center column: top search bar, view chips, and the active view's content.
+fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
+    let colors = app.colors.clone();
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Length(1), Constraint::Min(3)])
+        .split(area);
+
+    let input_style = if app.editing {
+        Style::default().fg(colors.info).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(colors.muted)
+    };
+    let search_key = app.cfg.keys.search.clone();
+    let search = Paragraph::new(Line::from(vec![
+        Span::styled(" ⌕  ", input_style),
+        Span::styled(&app.input, Style::default().fg(colors.fg)),
+        if app.editing {
+            Span::styled("█", Style::default().fg(colors.info))
+        } else {
+            Span::styled(
+                format!("  What do you want to play?   ({search_key})"),
+                Style::default().fg(colors.dim),
+            )
+        },
+    ]))
+    .block(Block::default().borders(Borders::ALL));
+    app.rects.search = Block::default().borders(Borders::ALL).inner(parts[0]);
+    f.render_widget(search, parts[0]);
+
+    // Filter / view chips
+    let chips = [
+        ("All", app.view == View::Home && app.pane == Pane::List),
+        ("Music", matches!(app.view, View::Search | View::PlaylistTracks)),
+        ("Playlists", app.view == View::Playlists),
+        ("Queue", app.pane == Pane::Queue),
+    ];
+    let mut spans = vec![Span::raw(" ")];
+    for (label, active) in chips {
+        spans.push(Span::styled(
+            format!(" {label} "),
+            if active {
+                Style::default().fg(colors.on_accent).bg(colors.accent).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(colors.dim).bg(colors.bar_bg)
+            },
+        ));
+        spans.push(Span::raw(" "));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), parts[1]);
+
+    let content_block = Block::default().padding(ratatui::widgets::Padding::horizontal(1));
+    let content = content_block.inner(parts[2]);
+    app.rects.main_list = content;
+    f.render_widget(content_block, parts[2]);
+
+    if app.pane == Pane::Queue {
+        draw_queue_view(f, app, content);
+    } else {
+        match app.view {
+            View::Home => draw_home(f, app, content),
+            View::Playlists => draw_playlists_view(f, app, content),
+            View::Search | View::PlaylistTracks => draw_tracks_view(f, app, content),
+        }
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        s.to_string()
+    } else if max <= 1 {
+        "…".to_string()
+    } else {
+        format!("{}…", chars[..max - 1].iter().collect::<String>())
+    }
+}
+
+/// Spotify-inspired Home view: quick-access playlist cards plus a "Getting started" panel.
+fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
+    let colors = app.colors.clone();
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let header = Line::from(vec![
+        Span::styled("Good ", Style::default().fg(colors.fg)),
+        Span::styled("evening", Style::default().fg(colors.accent).add_modifier(Modifier::BOLD)),
+        Span::styled("  —  Quick access", Style::default().fg(colors.muted)),
+    ]);
+    f.render_widget(Paragraph::new(header), Rect { x: area.x, y: area.y, width: area.width, height: 1 });
+    let grid_area = Rect {
+        x: area.x,
+        y: area.y.saturating_add(1),
+        width: area.width,
+        height: area.height.saturating_sub(1),
+    };
+
+    let cols = app.home_grid_columns().max(1);
+    let card_h = 4u16;
+    let max_cards = ((grid_area.height / card_h) as usize * cols).min(2 * cols);
+    let count = app.playlists.len().min(max_cards);
+    let card_w = grid_area.width / cols as u16;
+    let selected = app.list_state.selected().unwrap_or(0);
+    let palette = [colors.accent, colors.highlight, colors.info, colors.muted, colors.bar_bg];
+
+    for idx in 0..count {
+        let col = (idx % cols) as u16;
+        let row = (idx / cols) as u16;
+        let card = Rect {
+            x: grid_area.x.saturating_add(col.saturating_mul(card_w)),
+            y: grid_area.y.saturating_add(row.saturating_mul(card_h)),
+            width: card_w.saturating_sub(1),
+            height: card_h,
+        };
+        if card.width < 6 || card.height < 2 {
+            continue;
+        }
+        let (name, _) = &app.playlists[idx];
+        let active = idx == selected;
+        let tile_color = if idx == 0 { colors.highlight } else { palette[(idx + 1) % palette.len()] };
+        let bg = if active { colors.bar_bg } else { Color::Reset };
+        let cover = Line::from(vec![
+            Span::styled(
+                format!(" {:>3} ", if idx == 0 { "♥" } else { "♫" }),
+                Style::default().fg(colors.on_accent).bg(tile_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {}", truncate(name, card.width.saturating_sub(8) as usize)),
+                Style::default().fg(if active { colors.accent } else { colors.fg }).bg(bg),
+            ),
+        ]);
+        let sub = Line::from(Span::styled(
+            format!("  Playlist {}", idx + 1),
+            Style::default().fg(colors.dim).bg(bg),
+        ));
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(if active {
+                Style::default().fg(colors.accent)
+            } else {
+                Style::default().fg(colors.dim)
+            });
+        let inner = block.inner(card);
+        f.render_widget(block, card);
+        f.render_widget(Paragraph::new(vec![cover, sub]), inner);
+    }
+
+    // "Getting started" card below the grid, like Spotify's onboarding card.
+    let grid_rows = (count.div_ceil(cols)) as u16;
+    let tips_y = grid_area.y.saturating_add(grid_rows.saturating_mul(card_h)).saturating_add(1);
+    if tips_y + 2 <= grid_area.y.saturating_add(grid_area.height) {
+        let tips = Rect {
+            x: grid_area.x,
+            y: tips_y,
+            width: grid_area.width,
+            height: (grid_area.y.saturating_add(grid_area.height) - tips_y).min(5),
+        };
+        let text = vec![
+            Line::from(Span::styled(
+                "  Getting started with rustify",
+                Style::default().fg(colors.fg).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                "  Double-click a card or row to play  ·  Enter to open  ·  a to queue",
+                Style::default().fg(colors.muted),
+            )),
+            Line::from(Span::styled(
+                "  l lyrics  ·  Q quality  ·  S settings  ·  ? full keybindings",
+                Style::default().fg(colors.dim),
+            )),
+        ];
+        let card = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(colors.dim))
+            .title(" Tips ");
+        f.render_widget(Paragraph::new(text).block(card), tips);
+    }
+}
+
+fn draw_playlists_view(f: &mut Frame, app: &mut App, area: Rect) {
+    let colors = app.colors.clone();
+    let items: Vec<ListItem> = app
+        .playlists
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| {
+            ListItem::new(Line::from(vec![
+                Span::styled(format!(" {:>2}. ", i + 1), Style::default().fg(colors.dim)),
+                Span::styled(
+                    if i == 0 { "♥ " } else { "♫ " },
+                    Style::default().fg(if i == 0 { colors.highlight } else { colors.accent }),
+                ),
+                Span::styled(name.clone(), Style::default().fg(colors.fg)),
+            ]))
+        })
+        .collect();
+    let list = List::new(items)
+        .block(Block::default().title(" Playlists ").borders(Borders::NONE))
+        .highlight_style(Style::default().bg(colors.bar_bg).add_modifier(Modifier::BOLD))
+        .highlight_symbol("▸ ");
+    f.render_stateful_widget(list, area, &mut app.list_state);
+}
+
+fn draw_tracks_view(f: &mut Frame, app: &mut App, area: Rect) {
+    let colors = app.colors.clone();
+    let title = if app.view == View::Search {
+        format!(" Search results ({}) ", app.tracks.len())
+    } else {
+        format!(" {} ({}) ", app.playlist_name, app.tracks.len())
+    };
+    let header = Line::from(vec![
+        Span::styled("  #  ", Style::default().fg(colors.dim)),
+        Span::styled("TITLE", Style::default().fg(colors.dim)),
+        Span::styled("   ARTIST", Style::default().fg(colors.dim)),
+        Span::styled("   ALBUM", Style::default().fg(colors.dim)),
+    ]);
+    let inner = Rect { x: area.x, y: area.y.saturating_add(1), width: area.width, height: area.height.saturating_sub(1) };
+    f.render_widget(Paragraph::new(header), Rect { x: area.x, y: area.y, width: area.width, height: 1 });
+
+    let usable = inner.width.saturating_sub(4) as usize;
+    let col1 = (usable * 36 / 100).max(8);
+    let col2 = (usable * 28 / 100).max(6);
+    let col3 = usable.saturating_sub(col1).saturating_sub(col2);
+    let items: Vec<ListItem> = app
+        .tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let playing = app.now_playing.as_ref().is_some_and(|np| np.uri == t.uri);
+            let marker = if playing { "▶ " } else { "  " };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{:>3} ", i + 1), Style::default().fg(colors.dim)),
+                Span::styled(marker, Style::default().fg(colors.accent)),
+                Span::styled(
+                    truncate(&t.name, col1.saturating_sub(3)),
+                    Style::default().fg(if playing { colors.accent } else { colors.fg })
+                        .add_modifier(if playing { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+                Span::styled(format!("  {}", truncate(&t.artist(), col2)), Style::default().fg(colors.muted)),
+                Span::styled(format!("  {}", truncate(&t.album, col3)), Style::default().fg(colors.dim)),
+            ]))
+        })
+        .collect();
+    let list = List::new(items)
+        .block(Block::default().title(title).borders(Borders::NONE))
+        .highlight_style(Style::default().bg(colors.bar_bg).add_modifier(Modifier::BOLD))
+        .highlight_symbol("▸ ");
+    f.render_stateful_widget(list, inner, &mut app.list_state);
+}
+
+fn draw_queue_view(f: &mut Frame, app: &mut App, area: Rect) {
+    let colors = app.colors.clone();
+    let items: Vec<ListItem> = app
+        .queue
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let marker = if app.queue_index == Some(i) { "▶ " } else { "  " };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{:>3} ", i + 1), Style::default().fg(colors.dim)),
+                Span::styled(marker, Style::default().fg(colors.accent)),
+                Span::styled(truncate(&t.name, area.width.saturating_sub(18) as usize), Style::default().fg(colors.fg)),
+                Span::styled(format!(" — {}", t.artist()), Style::default().fg(colors.muted)),
+            ]))
+        })
+        .collect();
+    let list = List::new(items)
+        .block(Block::default().title(" Queue ").borders(Borders::NONE))
+        .highlight_style(Style::default().bg(colors.bar_bg).add_modifier(Modifier::BOLD))
+        .highlight_symbol("▸ ");
+    f.render_stateful_widget(list, area, &mut app.queue_state);
+}
+
+/// Right sidebar: stylized "cover art", track details, and live lyrics preview.
+fn draw_right_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
+    let colors = app.colors.clone();
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(12), Constraint::Min(4)])
+        .split(area);
+
+    let np_block = Block::default().borders(Borders::ALL).title(" Now Playing ");
+    let np = np_block.inner(parts[0]);
+    f.render_widget(np_block, parts[0]);
+
+    let mut rows: Vec<Line> = Vec::new();
+    if let Some(track) = &app.now_playing {
+        // Stylized block-letter cover art from the track's first word.
+        let word = track.name.split_whitespace().next().unwrap_or("♪");
+        let glyph_rows = block_font::render(word, Style::default().fg(colors.accent));
+        let width = np.width.max(1) as usize;
+        for r in glyph_rows {
+            let content = r.spans.first().map(|s| s.content.as_ref()).unwrap_or("");
+            let clipped: String = content.chars().take(width).collect();
+            rows.push(Line::from(Span::styled(clipped, Style::default().fg(colors.accent))));
+        }
+        while rows.len() < 4 {
+            rows.push(Line::raw(""));
+        }
+        rows.push(Line::from(Span::styled(
+            truncate(&track.name, width),
+            Style::default().fg(colors.fg).add_modifier(Modifier::BOLD),
+        )));
+        rows.push(Line::from(Span::styled(
+            truncate(&track.artist(), width),
+            Style::default().fg(colors.muted),
+        )));
+        rows.push(Line::from(Span::styled(
+            format!(" {} · {} ", app.cfg.source, app.cfg.audio_quality),
+            Style::default().fg(colors.info),
+        )));
+    } else {
+        rows.push(Line::from(Span::styled(
+            " Nothing playing",
+            Style::default().fg(colors.dim),
+        )));
+    }
+    let para = Paragraph::new(rows).alignment(Alignment::Center);
+    f.render_widget(para, np);
+
+    // Lyrics preview card (click to open full lyrics view).
+    let lyr_block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Lyrics preview ")
+        .border_style(Style::default().fg(colors.dim));
+    let lyr_inner = lyr_block.inner(parts[1]);
+    app.rects.lyrics_preview = lyr_inner;
+    f.render_widget(lyr_block, parts[1]);
+
+    let mut preview: Vec<Line> = Vec::new();
+    let width = lyr_inner.width.max(1) as usize;
+    match &app.lyrics {
+        None => preview.push(Line::from(Span::styled(
+            if app.cfg.lyrics.enabled { "Loading lyrics…" } else { "Lyrics disabled" },
+            Style::default().fg(colors.dim),
+        ))),
+        Some(lyrics) if lyrics.lines.is_empty() => preview.push(Line::from(Span::styled(
+            "No lyrics found",
+            Style::default().fg(colors.dim),
+        ))),
+        Some(lyrics) => {
+            let pos_ms = (app.player.position().as_millis() as i64 + app.cfg.lyrics.offset_ms).max(0) as u64;
+            let active = lyrics.active_index(pos_ms).unwrap_or(0);
+            let ctx = (lyr_inner.height.max(1) as usize / 3).min(3);
+            let start = active.saturating_sub(ctx);
+            let end = (active + ctx + 1).min(lyrics.lines.len());
+            for idx in start..end {
+                let line = &lyrics.lines[idx];
+                let text = app.cfg.lyrics.case.apply(&line.text);
+                let style = if idx == active {
+                    Style::default()
+                        .fg(colors.highlight)
+                        .bg(colors.bar_bg)
+                        .add_modifier(Modifier::BOLD)
+                } else if idx < active {
+                    Style::default().fg(colors.dim).bg(colors.bar_bg)
+                } else {
+                    Style::default().fg(colors.muted).bg(colors.bar_bg)
+                };
+                preview.push(Line::from(Span::styled(truncate(&text, width), style)));
+            }
+        }
+    }
+    f.render_widget(
+        Paragraph::new(preview)
+            .alignment(Alignment::Center)
+            .style(Style::default().bg(colors.bar_bg)),
+        lyr_inner,
+    );
+}
+
+/// Bottom full-width player bar with transport controls and seek bar.
+fn draw_player_bar(f: &mut Frame, app: &mut App, area: Rect) {
+    let colors = app.colors.clone();
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(area);
+
+    let left_w = (area.width * 32 / 100).max(18);
+    let right_w = (area.width * 28 / 100).max(18);
+    let center_w = area.width.saturating_sub(left_w).saturating_sub(right_w);
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Length(left_w),
+            Constraint::Length(center_w),
+            Constraint::Length(right_w),
+        ])
+        .split(parts[0]);
+
+    let (state, title, artist, ratio, label) = match &app.now_playing {
+        Some(track) => {
+            let pos = app.player.position();
+            let total = track.duration_ms.max(1) as u64;
+            let ratio = (pos.as_millis() as f64 / total as f64).clamp(0.0, 1.0);
+            let state = if app.player.is_done() { "…" } else if app.player.is_paused() { "⏸" } else { "▶" };
+            (
+                state.to_string(),
+                track.name.clone(),
+                track.artist(),
+                ratio,
+                format!(
+                    "{:02}:{:02} / {:02}:{:02}   vol {:.0}%",
+                    pos.as_secs() / 60,
+                    pos.as_secs() % 60,
+                    total / 60_000,
+                    (total / 1000) % 60,
+                    app.player.volume() * 100.0
+                ),
+            )
+        }
+        None => (
+            "■".to_string(),
+            "Nothing playing".into(),
+            String::new(),
+            0.0,
+            format!("vol {:.0}%", app.player.volume() * 100.0),
+        ),
+    };
+    let left_line = Line::from(vec![
+        Span::styled(format!(" {state} "), Style::default().fg(colors.accent)),
+        Span::styled(truncate(&title, left_w.saturating_sub(6) as usize), Style::default().fg(colors.fg).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            if artist.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", truncate(&artist, left_w.saturating_sub((title.chars().count() + 8).min(u16::MAX as usize) as u16) as usize))
+            },
+            Style::default().fg(colors.muted),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(left_line), cols[0]);
+
+    // Transport buttons: [ ⏮ ]  [ ⏸ / ▶ ]  [ ⏭ ], with exact clickable rects.
+    let btn_w = 7u16;
+    let gap = 2u16;
+    let total_w = btn_w * 3 + gap * 2;
+    let start_x = cols[1].x.saturating_add(cols[1].width.saturating_sub(total_w) / 2);
+    let y = cols[1].y;
+    app.rects.btn_prev = Rect { x: start_x, y, width: btn_w, height: 1 };
+    app.rects.btn_play = Rect { x: start_x.saturating_add(btn_w + gap), y, width: btn_w, height: 1 };
+    app.rects.btn_next = Rect { x: start_x.saturating_add((btn_w + gap) * 2), y, width: btn_w, height: 1 };
+    let pad = start_x.saturating_sub(cols[1].x) as usize;
+    let mut transport = vec![Span::raw(" ".repeat(pad))];
+    for (txt, key) in [(" ⏮ ", app.rects.btn_prev), (if app.player.is_paused() { " ▶ " } else { " ⏸ " }, app.rects.btn_play), (" ⏭ ", app.rects.btn_next)] {
+        let text = format!("[{txt}]");
+        let style = if key == app.rects.btn_play {
+            Style::default().fg(colors.on_accent).bg(colors.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(colors.muted)
+        };
+        transport.push(Span::styled(text, style));
+        transport.push(Span::raw("  "));
+    }
+    f.render_widget(Paragraph::new(Line::from(transport)), cols[1]);
+
+    let right_text = format!(
+        "{} / {}   {}",
+        app.cfg.source,
+        app.cfg.audio_quality,
+        truncate(&app.status, right_w.saturating_sub(24) as usize)
+    );
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            right_text,
+            Style::default().fg(if app.status_error { colors.error } else { colors.dim }),
+        )))
+        .alignment(Alignment::Right),
+        cols[2],
+    );
+
+    app.rects.gauge = parts[1];
+    f.render_widget(
+        Gauge::default()
+            .gauge_style(Style::default().fg(colors.accent).bg(colors.bar_bg))
+            .ratio(ratio)
+            .label(label),
+        parts[1],
+    );
 }
 
 /// Key name stored in the config when rebinding an action. Single characters
@@ -1247,192 +1871,6 @@ fn draw_lyrics(f: &mut Frame, app: &mut App) {
     }
 }
 
-fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
-    let colors = app.colors.clone();
-    let (title, items): (String, Vec<ListItem>) = match app.view {
-        View::Playlists => (
-            format!(" Playlists ({}) ", app.playlists.len()),
-            app.playlists
-                .iter()
-                .enumerate()
-                .map(|(i, (name, uri))| {
-                    ListItem::new(Line::from(vec![
-                        Span::styled(format!("{:>3}. ", i + 1), Style::default().fg(colors.dim)),
-                        Span::styled(name.clone(), Style::default().fg(colors.fg)),
-                        Span::styled(format!("   {uri}"), Style::default().fg(colors.dim)),
-                    ]))
-                })
-                .collect(),
-        ),
-        View::Search | View::PlaylistTracks => {
-            let title = if app.view == View::Search {
-                format!(" Spotify search ({}) ", app.tracks.len())
-            } else {
-                format!(" {} ({}) ", app.playlist_name, app.tracks.len())
-            };
-            (
-                title,
-                app.tracks
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| {
-                        ListItem::new(Line::from(vec![
-                            Span::styled(
-                                format!("{:>3}. ", i + 1),
-                                Style::default().fg(colors.dim),
-                            ),
-                            Span::styled(t.name.clone(), Style::default().fg(colors.fg)),
-                            Span::styled(
-                                format!(" — {}", t.artist()),
-                                Style::default().fg(colors.muted),
-                            ),
-                            Span::styled(
-                                format!("  [{}]", t.album),
-                                Style::default().fg(colors.dim),
-                            ),
-                        ]))
-                    })
-                    .collect(),
-            )
-        }
-    };
-
-    let focused = app.pane == Pane::List;
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(title)
-                .border_style(if focused {
-                    Style::default().fg(colors.accent)
-                } else {
-                    Style::default().fg(colors.dim)
-                }),
-        )
-        .highlight_style(
-            Style::default()
-                .bg(colors.bar_bg)
-                .fg(colors.fg)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▸ ");
-    f.render_stateful_widget(list, area, &mut app.list_state);
-}
-
-fn draw_queue(f: &mut Frame, app: &mut App, area: Rect) {
-    let colors = app.colors.clone();
-    let items: Vec<ListItem> = app
-        .queue
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let marker = if app.queue_index == Some(i) {
-                "▶ "
-            } else {
-                "  "
-            };
-            ListItem::new(Line::from(vec![
-                Span::styled(marker, Style::default().fg(colors.accent)),
-                Span::styled(t.name.clone(), Style::default().fg(colors.fg)),
-                Span::styled(
-                    format!(" — {}", t.artist()),
-                    Style::default().fg(colors.muted),
-                ),
-            ]))
-        })
-        .collect();
-    let focused = app.pane == Pane::Queue;
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!(" Queue ({}) ", app.queue.len()))
-                .border_style(if focused {
-                    Style::default().fg(colors.accent)
-                } else {
-                    Style::default().fg(colors.dim)
-                }),
-        )
-        .highlight_style(
-            Style::default()
-                .bg(colors.bar_bg)
-                .fg(colors.fg)
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("▸ ");
-    f.render_stateful_widget(list, area, &mut app.queue_state);
-}
-
-fn draw_now_playing(f: &mut Frame, app: &mut App, area: Rect) {
-    let colors = app.colors.clone();
-    let (line, ratio, label) = match &app.now_playing {
-        Some(track) => {
-            let pos = app.player.position();
-            let total = track.duration_ms.max(1) as u64;
-            let ratio = (pos.as_millis() as f64 / total as f64).clamp(0.0, 1.0);
-            let state = if app.player.is_done() {
-                "…"
-            } else if app.player.is_paused() {
-                "⏸"
-            } else {
-                "▶"
-            };
-            (
-                Line::from(vec![
-                    Span::styled(format!(" {state} "), Style::default().fg(colors.accent)),
-                    Span::styled(
-                        track.name.clone(),
-                        Style::default().fg(colors.fg).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!(" — {}", track.artist()),
-                        Style::default().fg(colors.muted),
-                    ),
-                    Span::styled(
-                        format!("   [{}]", app.audio_label),
-                        Style::default().fg(colors.info),
-                    ),
-                ]),
-                ratio,
-                format!(
-                    "{:02}:{:02}/{:02}:{:02}  vol {:.0}%",
-                    pos.as_secs() / 60,
-                    pos.as_secs() % 60,
-                    total / 60_000,
-                    (total / 1000) % 60,
-                    app.player.volume() * 100.0
-                ),
-            )
-        }
-        None => (
-            Line::from(Span::styled(
-                " Nothing playing",
-                Style::default().fg(colors.dim),
-            )),
-            0.0,
-            format!("vol {:.0}%", app.player.volume() * 100.0),
-        ),
-    };
-
-    let block = Block::default().borders(Borders::ALL).title(" Now Playing ");
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-    let parts = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1)])
-        .split(inner);
-    app.rects.now_playing = parts[0];
-    app.rects.gauge = parts[1];
-    f.render_widget(Paragraph::new(line), parts[0]);
-    f.render_widget(
-        Gauge::default()
-            .gauge_style(Style::default().fg(colors.accent).bg(colors.bar_bg))
-            .ratio(ratio)
-            .label(label),
-        parts[1],
-    );
-}
-
 fn draw_help(f: &mut Frame, app: &App) {
     let colors = app.colors.clone();
     let keys = &app.cfg.keys;
@@ -1447,7 +1885,7 @@ fn draw_help(f: &mut Frame, app: &App) {
     let (key_vu, key_vd, key_src, key_qual) = (k(&keys.volume_up), k(&keys.volume_down), k(&keys.cycle_source), k(&keys.cycle_quality));
     let (key_lyr, key_set, key_help, key_add) = (k(&keys.toggle_lyrics), k(&keys.settings), k(&keys.toggle_help), k(&keys.queue_add));
     let (key_tab, key_up, key_down, key_enter) = (k(&keys.tab), k(&keys.up), k(&keys.down), k(&keys.enter));
-    let (key_v1, key_v2, key_v3) = (k(&keys.view_search), k(&keys.view_playlists), k(&keys.view_queue));
+    let (key_v0, key_v1, key_v2, key_v3) = (k(&keys.view_home), k(&keys.view_search), k(&keys.view_playlists), k(&keys.view_queue));
     let area = centered_rect(60, 60, f.area());
     f.render_widget(Clear, area);
     let mut text = vec![
@@ -1463,8 +1901,8 @@ fn draw_help(f: &mut Frame, app: &App) {
         Line::from(format!("{:<14} play selected track / open selected playlist", key_enter)),
         Line::from(format!("{:<14} append selected track to queue", key_add)),
         Line::from(format!(
-            "{}/{}/{}   search results / playlists / queue",
-            key_v1, key_v2, key_v3
+            "{}/{}/{}/{}   home / search / playlists / queue",
+            key_v0, key_v1, key_v2, key_v3
         )),
         Line::from(format!("{:<14} switch pane focus", key_tab)),
         Line::from(format!("{:<14} move selection", format!("{key_up}/{key_down} or j/k"))),
@@ -1483,7 +1921,8 @@ fn draw_help(f: &mut Frame, app: &App) {
         Line::from("double-click    play track / open playlist"),
         Line::from("scroll wheel    move selection"),
         Line::from("click search    type a query"),
-        Line::from("click playing   pause / resume"),
+        Line::from("click transport prev / play / next"),
+        Line::from("click lyrics    open full lyrics view"),
         Line::from("click/drag bar  seek"),
         Line::from(""),
         Line::from(Span::styled(
@@ -1549,12 +1988,24 @@ mod tests {
     #[test]
     fn rect_contains_checks_bounds() {
         let r = rect(2, 3, 4, 5);
-        let lr = LayoutRects { list: r, ..Default::default() };
+        let lr = LayoutRects { main_list: r, ..Default::default() };
         assert!(lr.contains(r, 2, 3));
         assert!(lr.contains(r, 5, 7));
         assert!(!lr.contains(r, 6, 7));
         assert!(!lr.contains(r, 5, 8));
         assert!(!lr.contains(r, 1, 3));
+    }
+
+    #[test]
+    fn home_grid_maps_cells_to_playlist_indices() {
+        let area = rect(0, 0, 60, 9);
+        assert_eq!(grid_index_at(area, 2, 1, 8, 3, 3), Some(0));
+        assert_eq!(grid_index_at(area, 22, 1, 8, 3, 3), Some(1));
+        assert_eq!(grid_index_at(area, 42, 1, 8, 3, 3), Some(2));
+        assert_eq!(grid_index_at(area, 2, 4, 8, 3, 3), Some(3));
+        assert_eq!(grid_index_at(area, 2, 7, 8, 3, 3), Some(6));
+        assert_eq!(grid_index_at(area, 2, 7, 5, 3, 3), None);
+        assert_eq!(grid_index_at(area, 61, 1, 8, 3, 3), None);
     }
 
     #[test]
