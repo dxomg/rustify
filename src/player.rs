@@ -147,62 +147,124 @@ impl AudioPlayer {
     }
 }
 
-fn play_inner(inner: &Inner, source: &AudioSource) -> Result<(), PlayerError> {
+/// Create a decoder for `source` (WebM/Opus or anything Symphonia supports).
+fn open_decoder(source: &AudioSource) -> Result<Box<dyn Source<Item = f32> + Send>, PlayerError> {
     // YouTube Music's highest-bitrate audio is Opus inside WebM. Symphonia
     // has an MKV demuxer but no Opus decoder, so use our pure-Rust
     // WebM/Opus source directly for those streams.
     let is_webm = source.label.contains("(webm)");
-    let playable: Box<dyn Source<Item = f32> + Send> = if is_webm {
+    if is_webm {
         let stream = HttpStream::open(source, source.deezer_id)?;
         let len = stream.total_len();
-        Box::new(WebmOpusSource::open(stream, len)?)
-    } else {
-        let stream = HttpStream::open(source, source.deezer_id)?;
-        let total = stream.total_len();
-        let mut builder = Decoder::builder().with_data(stream);
-        if let Some(len) = total {
-            builder = builder.with_byte_len(len);
+        return Ok(Box::new(WebmOpusSource::open(stream, len)?));
+    }
+    let stream = HttpStream::open(source, source.deezer_id)?;
+    let total = stream.total_len();
+    let mut builder = Decoder::builder().with_data(stream);
+    if let Some(len) = total {
+        builder = builder.with_byte_len(len);
+    }
+    match builder.build() {
+        Ok(decoder) => Ok(Box::new(decoder)),
+        Err(rodio::decoder::DecoderError::UnrecognizedFormat) => {
+            let stream = HttpStream::open(source, source.deezer_id)?;
+            let len = stream.total_len();
+            Ok(Box::new(WebmOpusSource::open(stream, len)?))
         }
-        match builder.build() {
-            Ok(decoder) => Box::new(decoder),
-            Err(rodio::decoder::DecoderError::UnrecognizedFormat) => {
-                let stream = HttpStream::open(source, source.deezer_id)?;
-                let len = stream.total_len();
-                Box::new(WebmOpusSource::open(stream, len)?)
-            }
-            Err(err) => return Err(err.into()),
-        }
-    };
+        Err(err) => Err(err.into()),
+    }
+}
 
-    let mut sink = DeviceSinkBuilder::open_default_sink()
+/// Open the default output device with a generous buffer (avoids ALSA xrun /
+/// `snd_pcm_avail_delay` EIO errors on dmix/PipeWire/PulseAudio) and a custom
+/// error callback that signals recovery instead of printing to stderr.
+fn open_sink(
+    errored: Arc<AtomicBool>,
+) -> Result<rodio::stream::MixerDeviceSink, PlayerError> {
+    let builder = DeviceSinkBuilder::from_default_device()
+        .map_err(|e| PlayerError::Sink(e.to_string()))?
+        .with_buffer_size(rodio::cpal::BufferSize::Fixed(4096))
+        .with_error_callback(move |err| {
+            log::warn!("audio stream error: {err}");
+            errored.store(true, Ordering::SeqCst);
+        });
+    let mut sink = builder
+        .open_sink_or_fallback()
         .map_err(|e| PlayerError::Sink(e.to_string()))?;
     // Rodio prints a message to stderr every time a DeviceSink is dropped
     // (i.e. on every song switch) unless disabled.
     sink.log_on_drop(false);
-    let player = Player::connect_new(sink.mixer());
-    player.set_volume(inner.volume_milli.load(Ordering::Relaxed) as f32 / 1000.0);
-    if inner.paused.load(Ordering::SeqCst) {
-        player.pause();
-    }
-    player.append(playable);
+    Ok(sink)
+}
 
-    *inner.player.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? = Some(player);
-    loop {
-        let empty = inner
-            .player
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|p| p.empty()))
-            .unwrap_or(true);
-        if empty {
-            break;
+fn play_inner(inner: &Inner, source: &AudioSource) -> Result<(), PlayerError> {
+    let mut resume_at = Duration::ZERO;
+    let mut last_err = String::new();
+    for attempt in 0..4 {
+        let errored = Arc::new(AtomicBool::new(false));
+        let playable = open_decoder(source)?;
+        let mut sink = match open_sink(errored.clone()) {
+            Ok(sink) => sink,
+            Err(err) => {
+                last_err = err.to_string();
+                log::warn!("opening audio sink failed (attempt {}): {last_err}", attempt + 1);
+                if attempt + 1 < 4 {
+                    std::thread::sleep(Duration::from_millis(300 * (attempt + 1) as u64));
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+        let player = Player::connect_new(sink.mixer());
+        player.set_volume(inner.volume_milli.load(Ordering::Relaxed) as f32 / 1000.0);
+        if inner.paused.load(Ordering::SeqCst) {
+            player.pause();
         }
-        std::thread::sleep(Duration::from_millis(80));
+        player.append(playable);
+        if !resume_at.is_zero() {
+            let _ = player.try_seek(resume_at);
+        }
+        *inner.player.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? = Some(player);
+
+        let mut recovery_pos = None;
+        loop {
+            if errored.load(Ordering::SeqCst) {
+                recovery_pos = inner
+                    .player
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|p| p.get_pos()));
+                break;
+            }
+            let empty = inner
+                .player
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|p| p.empty()))
+                .unwrap_or(true);
+            if empty {
+                *inner.player.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? = None;
+                inner.paused.store(false, Ordering::SeqCst);
+                inner.done.store(true, Ordering::SeqCst);
+                drop(sink);
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        *inner.player.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? = None;
+        drop(sink);
+        if let Some(pos) = recovery_pos {
+            resume_at = pos;
+        }
+        if attempt + 1 < 4 {
+            log::warn!("audio stream interrupted; recreating sink and resuming at {resume_at:?}");
+            std::thread::sleep(Duration::from_millis(250 * (attempt + 1) as u64));
+        } else {
+            return Err(PlayerError::Sink(format!(
+                "audio output failed repeatedly ({last_err})"
+            )));
+        }
     }
-    *inner.player.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? = None;
-    inner.paused.store(false, Ordering::SeqCst);
-    inner.done.store(true, Ordering::SeqCst);
-    drop(sink);
     Ok(())
 }
 
