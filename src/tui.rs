@@ -33,6 +33,7 @@ use crate::{
     lyrics::{fetch as fetch_lyrics, Lyrics},
     mpris::{MediaCommand, MediaControl, MediaState},
     player::AudioPlayer,
+    rich_presence::{PresenceState, RichPresence},
     settings_ui::{self, SettingsState, TextField},
     sources::{self, AudioSource},
     spotify::{AlbumView, ArtistView, Spotify, SpotifyError, TrackInfo},
@@ -269,6 +270,8 @@ struct App {
     http: reqwest::Client,
     player: AudioPlayer,
     media: MediaControl,
+    rich_presence: RichPresence,
+    track_started_at: Option<u64>,
     view: View,
     playlist_name: String,
     current_playlist_uri: Option<String>,
@@ -364,6 +367,8 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
     let mut app = App {
         player: AudioPlayer::new(volume),
         media,
+        rich_presence: RichPresence::new(&cfg),
+        track_started_at: None,
         cfg,
         colors,
         spotify,
@@ -422,6 +427,7 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         terminal.draw(|f| draw(f, &mut app))?;
     }
     app.player.stop();
+    app.rich_presence.clear();
     Ok(())
 }
 
@@ -1230,16 +1236,31 @@ impl App {
         };
         self.media.update(MediaState {
             status,
-            title,
-            artist,
-            album,
+            title: title.clone(),
+            artist: artist.clone(),
+            album: album.clone(),
             duration_us,
             position_us: self.player.position().as_micros().min(i64::MAX as u128) as i64,
             volume: self.player.volume() as f64,
         });
+        let started_at = self.track_started_at.unwrap_or(0);
+        let ends_at = if status == "Playing" && started_at > 0 && duration_us > 0 {
+            started_at.saturating_add((duration_us / 1_000_000) as u64)
+        } else {
+            0
+        };
+        self.rich_presence.update(PresenceState {
+            title: title.clone(),
+            artist: artist.clone(),
+            album: album.clone(),
+            playing: status == "Playing",
+            started_at: started_at as i64,
+            ends_at: ends_at as i64,
+        });
     }
 
     fn stop_playback(&mut self) {
+        self.track_started_at = None;
         self.player.stop();
         self.resolving = false;
         self.now_playing = None;
@@ -1842,6 +1863,10 @@ impl App {
             }
             Msg::Audio(audio, track, cache_key) => {
                 self.resolving = false;
+                self.track_started_at = Some(std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs());
                 self.audio_label = audio.label.clone();
                 self.status = format!("Playing {} — {} ({:?})", track.name, audio.label, audio.via);
                 self.player.play(audio, cache_key);
@@ -1961,6 +1986,10 @@ impl App {
                 let field = TextField::CacheLimit;
                 self.settings.text_edit = Some((field, field.get(&self.cfg)));
             }
+            settings_ui::SettingsTab::Integrations if idx == 1 => {
+                let field = TextField::DiscordClientId;
+                self.settings.text_edit = Some((field, field.get(&self.cfg)));
+            }
             _ => {
                 self.settings_change(1);
             }
@@ -1968,6 +1997,7 @@ impl App {
     }
 
     fn handle_settings_key(&mut self, key: crossterm::event::KeyEvent) {
+        self.rich_presence.set_config(&self.cfg);
         if let Some(action) = self.settings.rebind {
             match key.code {
                 KeyCode::Esc => self.settings.rebind = None,

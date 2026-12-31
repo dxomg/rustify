@@ -307,6 +307,23 @@ impl Default for CacheSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct RichPresenceSettings {
+    pub enabled: bool,
+    /// Discord application/client ID (create an app in the Discord Developer Portal).
+    pub discord_client_id: Option<String>,
+}
+
+impl Default for RichPresenceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            discord_client_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UiSettings {
     /// Left pane width percentage (20..80).
     pub layout_split: u16,
@@ -742,6 +759,8 @@ pub struct Config {
     pub ui: UiSettings,
     /// Metadata and song caching.
     pub cache: CacheSettings,
+    /// Discord Rich Presence settings.
+    pub rich_presence: RichPresenceSettings,
 }
 
 impl Default for Config {
@@ -764,6 +783,7 @@ impl Default for Config {
             lyrics: LyricsSettings::default(),
             ui: UiSettings::default(),
             cache: CacheSettings::default(),
+            rich_presence: RichPresenceSettings::default(),
         }
     }
 }

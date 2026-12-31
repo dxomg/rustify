@@ -7,6 +7,7 @@ mod lyrics;
 mod mpris;
 mod opus_webm;
 mod player;
+mod rich_presence;
 mod settings_ui;
 mod sources;
 mod spotify;

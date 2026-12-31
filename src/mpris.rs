@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -79,18 +78,22 @@ mod linux {
     use super::*;
     use zbus::{Connection, interface, zvariant::OwnedValue};
 
-    static CONNECTION: std::sync::OnceLock<Mutex<Option<Connection>>> = std::sync::OnceLock::new();
+    static BUS: std::sync::OnceLock<Mutex<Option<(Connection, Arc<Mutex<MediaState>>)>>> =
+        std::sync::OnceLock::new();
 
-    fn conn_slot() -> &'static Mutex<Option<Connection>> {
-        CONNECTION.get_or_init(|| Mutex::new(None))
+    fn bus() -> &'static Mutex<Option<(Connection, Arc<Mutex<MediaState>>)>> {
+        BUS.get_or_init(|| Mutex::new(None))
     }
 
     pub async fn start(
         tx: mpsc::UnboundedSender<MediaCommand>,
         state: Arc<Mutex<MediaState>>,
     ) {
-        let player = MprisPlayer { tx, state };
-        match ConnectionBuilder::session()
+        let player = MprisPlayer {
+            tx,
+            state: state.clone(),
+        };
+        match zbus::connection::Builder::session()
             .and_then(|b| b.name("org.mpris.MediaPlayer2.rustify"))
             .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", MprisRoot))
             .and_then(|b| b.serve_at("/org/mpris/MediaPlayer2", player))
@@ -98,7 +101,7 @@ mod linux {
             .await
         {
             Ok(conn) => {
-                *conn_slot().lock().unwrap() = Some(conn);
+                *bus().lock().unwrap() = Some((conn, state));
                 log::info!("MPRIS2 registered as org.mpris.MediaPlayer2.rustify");
             }
             Err(e) => log::warn!("MPRIS2 registration failed (no D-Bus session?): {e}"),
@@ -106,20 +109,51 @@ mod linux {
     }
 
     pub fn notify() {
-        let Some(conn) = conn_slot().lock().unwrap().clone() else {
+        let Some((conn, state)) = bus().lock().unwrap().clone() else {
             return;
         };
         tokio::spawn(async move {
-            use zbus::object_server::Interface;
-            let Ok(server) = conn.object_server() else { return };
-            let Ok(iface) = server
-                .interface::<_, MprisPlayer>("/org/mpris/MediaPlayer2")
-                .await
-            else {
-                return;
+            use std::collections::HashMap;
+            use zbus::zvariant::Value;
+
+            let mut changed: HashMap<&str, Value<'_>> = HashMap::new();
+            let metadata = {
+                let s = state.lock().unwrap();
+                changed.insert("PlaybackStatus", Value::from(s.status));
+                changed.insert("Position", Value::from(s.position_us));
+                changed.insert("Volume", Value::from(s.volume));
+                let id = if s.title.is_empty() {
+                    "/org/mpris/MediaPlayer2/TrackList/NoTrack"
+                } else {
+                    "/org/mpris/MediaPlayer2/rustify/current"
+                };
+                let mut map = HashMap::new();
+                map.insert(
+                    "mpris:trackid".into(),
+                    Value::from(zbus::zvariant::ObjectPath::try_from(id).unwrap()),
+                );
+                if !s.title.is_empty() {
+                    map.insert("xesam:title".into(), Value::from(s.title.clone()));
+                    map.insert("xesam:artist".into(), Value::from(vec![s.artist.clone()]));
+                    map.insert("xesam:album".into(), Value::from(s.album.clone()));
+                    map.insert("mpris:length".into(), Value::from(s.duration_us));
+                }
+                map
             };
-            let changed = iface.get().mut_properties();
-            if let Err(e) = iface.properties_changed(changed).await {
+            changed.insert("Metadata", Value::from(metadata));
+            if let Err(e) = conn
+                .emit_signal(
+                    Some("/org/mpris/MediaPlayer2"),
+                    "org.freedesktop.DBus.Properties",
+                    "PropertiesChanged",
+                    &(
+                        "org.mpris.MediaPlayer2.Player",
+                        changed,
+                        Vec::<&str>::new(),
+                    ),
+                )
+                .await
+            {
                 log::debug!("MPRIS properties_changed: {e}");
             }
         });
@@ -164,8 +198,6 @@ mod linux {
         state: Arc<Mutex<MediaState>>,
     }
 
-    use zbus::ConnectionBuilder;
-
     #[interface(name = "org.mpris.MediaPlayer2.Player")]
     impl MprisPlayer {
         fn play(&self) {
@@ -203,6 +235,7 @@ mod linux {
         }
         #[zbus(property)]
         fn metadata(&self) -> HashMap<String, OwnedValue> {
+            use std::collections::HashMap;
             let s = self.state.lock().unwrap();
             let mut map = HashMap::new();
             let id = if s.title.is_empty() {

@@ -19,6 +19,7 @@ pub enum SettingsTab {
     Audio,
     Ui,
     Cache,
+    Integrations,
     Keys,
 }
 
@@ -29,6 +30,7 @@ impl SettingsTab {
         SettingsTab::Audio,
         SettingsTab::Ui,
         SettingsTab::Cache,
+        SettingsTab::Integrations,
         SettingsTab::Keys,
     ];
 
@@ -39,6 +41,7 @@ impl SettingsTab {
             Self::Audio => "Audio",
             Self::Ui => "UI",
             Self::Cache => "Cache",
+            Self::Integrations => "Integrations",
             Self::Keys => "Keys",
         }
     }
@@ -67,6 +70,7 @@ pub enum TextField {
     YtdlpFormat,
     DzmediaUrl,
     CacheLimit,
+    DiscordClientId,
 }
 
 impl TextField {
@@ -83,6 +87,7 @@ impl TextField {
             Self::YtdlpFormat => "yt-dlp -f format",
             Self::DzmediaUrl => "dzmedia URL (blank = off)",
             Self::CacheLimit => "song cache limit (MB or GB, 0 = off)",
+            Self::DiscordClientId => "Discord application client ID (blank = off)",
         }
     }
 
@@ -99,6 +104,7 @@ impl TextField {
             Self::YtdlpFormat => cfg.ytdlp_format.clone().unwrap_or_default(),
             Self::DzmediaUrl => cfg.dzmedia_url.clone().unwrap_or_default(),
             Self::CacheLimit => crate::cache::format_size_mb(cfg.cache.max_songs_mb),
+            Self::DiscordClientId => cfg.rich_presence.discord_client_id.clone().unwrap_or_default(),
         }
     }
 
@@ -121,6 +127,7 @@ impl TextField {
                     opt.as_deref().and_then(crate::cache::parse_size_mb).unwrap_or(0);
                 crate::cache::set_audio_limit(cfg.cache.max_songs_mb);
             }
+            Self::DiscordClientId => cfg.rich_presence.discord_client_id = opt,
         }
     }
 }
@@ -141,6 +148,7 @@ impl SettingsTab {
             Self::Audio => 7,
             Self::Ui => 4,
             Self::Cache => 4,
+            Self::Integrations => 2,
             Self::Keys => Action::ALL.len(),
         }
     }
@@ -228,6 +236,22 @@ fn row(cfg: &Config, tab: SettingsTab, idx: usize) -> Option<(String, String, Op
                 "clear metadata cache".into(),
                 format!("({} entries)", crate::cache::meta().len()),
                 None,
+            ),
+            _ => return None,
+        },
+        SettingsTab::Integrations => match idx {
+            0 => (
+                "Discord rich presence".into(),
+                if cfg.rich_presence.enabled { "on" } else { "off" }.into(),
+                None,
+            ),
+            1 => (
+                "Discord client ID".into(),
+                cfg.rich_presence
+                    .discord_client_id
+                    .clone()
+                    .unwrap_or_else(|| "(not set)".into()),
+                Some(TextField::DiscordClientId),
             ),
             _ => return None,
         },
@@ -352,6 +376,12 @@ pub fn cycle(cfg: &mut Config, tab: SettingsTab, idx: usize, dir: i32) -> Option
             }
             _ => field,
         },
+        SettingsTab::Integrations => {
+            if idx == 0 {
+                cfg.rich_presence.enabled = !cfg.rich_presence.enabled;
+            }
+            None
+        }
         SettingsTab::Keys => None,
     }
 }

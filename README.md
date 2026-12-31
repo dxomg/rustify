@@ -135,6 +135,7 @@ preview (click it or press `l` to expand to full-screen lyrics).
 | `I` / `X` | Add selected track to a playlist / remove track from current playlist or Liked Songs |
 | `m` | Context menu for the selected track or playlist |
 | `F` | Invalidate metadata cache and refresh the current view |
+| Media keys | Play/Pause, Next, Previous, Stop, Volume Up/Down (crossterm media keys; MPRIS2 on Linux) |
 | `S` | Open the settings menu |
 | `?` | Toggle help overlay |
 | `q` | Quit |
@@ -260,6 +261,7 @@ is applied live and saved to `config.json` automatically.
 | Audio | Default source, audio quality, volume, auto-advance, dzmedia URL, yt-dlp format, YTM search prefix |
 | UI | Main area width percentage (`40`–`85`), mouse support, status bar, help hint |
 | Cache | Song cache limit (`512 MB` default; accepts `MB`/`GB`, `0` = off), metadata TTL hours, clear song/metadata caches |
+| Integrations | Discord Rich Presence on/off and Discord application client ID |
 | Keys | Rebind any action; press a key while the row is selected, `Esc` to cancel |
 
 The same fields live under `theme`, `lyrics`, `ui`, `keys`, and top-level audio
@@ -279,6 +281,21 @@ defaults. Example:
 - **Deezer public API**: search responses are cached in memory for the session, and HTTP 429 / `Quota limit exceeded` responses are retried with backoff. Press `r` to switch to `ytm` or `preview` if Deezer throttles your IP.
 - **YouTube Music (managed yt-dlp)**: a 429 from YouTube is reported with a hint to wait or configure yt-dlp cookies. `auto` mode still falls back to Deezer previews. Delete `<config>/bin/yt-dlp(.exe)` to force an immediate re-download.
 - Run with `RUST_LOG=warn` to see which service returned the 429.
+
+## Media keys, MPRIS & Discord Rich Presence
+
+- **Media keys**: Play/Pause, Next, Previous (restarts if >3s in), Stop, and
+  volume keys are handled directly via crossterm's `MediaKeyCode`.
+- **Linux MPRIS2**: rustify registers as `org.mpris.MediaPlayer2.rustify`, so
+  GNOME/KDE/system media controls and global media keys see it as a music app
+  and control playback (pure-Rust `zbus`, no libdbus required). If no D-Bus
+  session is available, it falls back gracefully.
+- **Discord Rich Presence**: shows the current track, artist/album, and
+  remaining time in Discord via the local Discord IPC socket (Windows named
+  pipe / Unix UnixStream). Discord requires an application ID: create one in
+  the [Discord Developer Portal](https://discord.com/developers/applications),
+  then set `rich_presence.discord_client_id` in `config.json` or in
+  **Settings → Integrations → Discord client ID**. Leave it blank to disable.
 
 ## Caching
 
