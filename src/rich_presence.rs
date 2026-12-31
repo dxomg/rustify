@@ -31,6 +31,7 @@ pub struct PresenceState {
     pub title: String,
     pub artist: String,
     pub album: String,
+    pub cover_url: Option<String>,
     pub playing: bool,
     /// Unix timestamp (seconds) when the current track started.
     pub started_at: i64,
@@ -151,6 +152,12 @@ fn build_activity(state: &PresenceState) -> serde_json::Value {
         },
         "instance": false
     });
+    if let Some(url) = &state.cover_url {
+        activity["assets"] = serde_json::json!({
+            "large_image": url,
+            "large_text": state.album
+        });
+    }
     if state.playing && state.ends_at > state.started_at {
         activity["timestamps"] = serde_json::json!({
             "start": state.started_at,
@@ -158,6 +165,35 @@ fn build_activity(state: &PresenceState) -> serde_json::Value {
         });
     }
     activity
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn includes_album_cover_when_available() {
+        let state = PresenceState {
+            title: "Around the World".into(),
+            artist: "Daft Punk".into(),
+            album: "Homework".into(),
+            cover_url: Some("https://i.scdn.co/image/abc".into()),
+            playing: true,
+            started_at: 1000,
+            ends_at: 1429,
+        };
+        let a = build_activity(&state);
+        assert_eq!(a["type"], 2);
+        assert_eq!(a["assets"]["large_image"], "https://i.scdn.co/image/abc");
+        assert_eq!(a["assets"]["large_text"], "Homework");
+        assert_eq!(a["timestamps"]["start"], 1000);
+    }
+
+    #[test]
+    fn omits_assets_without_cover() {
+        let a = build_activity(&PresenceState::default());
+        assert!(a.get("assets").is_none());
+    }
 }
 
 fn now_secs() -> u64 {

@@ -1225,14 +1225,15 @@ impl App {
         } else {
             "Playing"
         };
-        let (title, artist, album, duration_us) = match &self.now_playing {
+        let (title, artist, album, duration_us, cover_url) = match &self.now_playing {
             Some(t) => (
                 t.name.clone(),
                 t.artist(),
                 t.album.clone(),
                 (t.duration_ms.max(0) as i64) * 1000,
+                t.cover_url.clone(),
             ),
-            None => (String::new(), String::new(), String::new(), 0),
+            None => (String::new(), String::new(), String::new(), 0, None),
         };
         self.media.update(MediaState {
             status,
@@ -1253,6 +1254,7 @@ impl App {
             title: title.clone(),
             artist: artist.clone(),
             album: album.clone(),
+            cover_url,
             playing: status == "Playing",
             started_at: started_at as i64,
             ends_at: ends_at as i64,
