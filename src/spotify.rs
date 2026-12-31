@@ -1,6 +1,7 @@
 use std::{
     fs,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -171,9 +172,15 @@ pub struct AlbumView {
     pub tracks: Vec<TrackInfo>,
 }
 
+struct SpotifyInner {
+    session: tokio::sync::RwLock<Session>,
+    cfg: Config,
+    username: String,
+}
+
 #[derive(Clone)]
 pub struct Spotify {
-    session: Session,
+    inner: Arc<SpotifyInner>,
     api_client: reqwest::Client,
 }
 
@@ -234,12 +241,13 @@ impl Spotify {
         Ok(())
     }
 
-    pub async fn connect(cfg: &Config) -> Result<Self, SpotifyError> {
-        let cache = make_cache()?;
-        let credentials = if let Some(blob) = cache.credentials() {
+    /// Obtain reusable librespot credentials from the cache or OAuth auth file.
+    async fn credentials(cfg: &Config, cache: &Cache) -> Result<Credentials, SpotifyError> {
+        if let Some(blob) = cache.credentials() {
             // Reusable credentials from a previous librespot session (most reliable).
-            blob
-        } else if let Some(mut auth) = load_auth()? {
+            return Ok(blob);
+        }
+        if let Some(mut auth) = load_auth()? {
             if auth.needs_refresh() && !auth.refresh_token.is_empty() {
                 auth = Auth::from_oauth(
                     &refresh_token(cfg.client_id(), &cfg.redirect_uri(), &auth.refresh_token)
@@ -247,20 +255,59 @@ impl Spotify {
                 );
                 save_auth(&auth)?;
             }
-            Credentials::with_access_token(auth.access_token)
-        } else {
-            return Err(SpotifyError::NotLoggedIn);
-        };
+            return Ok(Credentials::with_access_token(auth.access_token));
+        }
+        Err(SpotifyError::NotLoggedIn)
+    }
+
+    pub async fn connect(cfg: &Config) -> Result<Self, SpotifyError> {
+        let cache = make_cache()?;
+        let credentials = Self::credentials(cfg, &cache).await?;
         let session = Session::new(make_session_config(cfg), Some(cache));
         session.connect(credentials, true).await?;
+        let username = session.username();
         Ok(Self {
-            session,
+            inner: Arc::new(SpotifyInner {
+                session: tokio::sync::RwLock::new(session),
+                cfg: cfg.clone(),
+                username,
+            }),
             api_client: reqwest::Client::new(),
         })
     }
 
+    /// Return a live session, transparently reconnecting if librespot closed
+    /// the connection (`Connection to server closed.` / `session.shutdown()`).
+    async fn session(&self) -> Result<tokio::sync::RwLockReadGuard<'_, Session>, SpotifyError> {
+        {
+            let guard = self.inner.session.read().await;
+            if !guard.is_invalid() {
+                return Ok(guard);
+            }
+        }
+        self.reconnect().await?;
+        Ok(self.inner.session.read().await)
+    }
+
+    /// Force a fresh connection using cached/OAuth credentials.
+    pub async fn reconnect(&self) -> Result<(), SpotifyError> {
+        let mut guard = self.inner.session.write().await;
+        if !guard.is_invalid() {
+            return Ok(());
+        }
+        log::info!("Spotify session closed; reconnecting…");
+        let cfg = &self.inner.cfg;
+        let cache = make_cache()?;
+        let credentials = Self::credentials(cfg, &cache).await?;
+        let session = Session::new(make_session_config(cfg), Some(cache));
+        session.connect(credentials, true).await?;
+        *guard = session;
+        log::info!("Spotify session reconnected");
+        Ok(())
+    }
+
     pub fn username(&self) -> String {
-        self.session.username()
+        self.inner.username.clone()
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<TrackInfo>, SpotifyError> {
@@ -271,7 +318,8 @@ impl Spotify {
             .collect::<Vec<_>>()
             .join("+");
         let context = self
-            .session
+            .session()
+            .await?
             .spclient()
             .get_context(&format!("spotify:search:{encoded}"))
             .await?;
@@ -290,12 +338,13 @@ impl Spotify {
     }
 
     pub async fn playlists(&self) -> Result<Vec<(String, String)>, SpotifyError> {
-        let user = self.session.username();
+        let user = self.username();
         let endpoint = format!(
             "/playlist/v2/user/{user}/rootlist?decorate=revision,attributes,length,owner,capabilities,status_code&from=0&length=200"
         );
         let res = self
-            .session
+            .session()
+            .await?
             .spclient()
             .request_as_json(&http::Method::GET, &endpoint, None, None)
             .await?;
@@ -335,7 +384,7 @@ impl Spotify {
                 0,
                 (
                     "Liked Songs".to_string(),
-                    format!("spotify:user:{}:collection", self.session.username()),
+                    format!("spotify:user:{}:collection", self.username()),
                 ),
             );
         }
@@ -364,7 +413,7 @@ impl Spotify {
         // Liked Songs / collections are resolved through context-resolve, then
         // enriched with full track metadata (context pages only contain URIs).
         if uri.ends_with(":collection") {
-            let context = self.session.spclient().get_context(&uri).await?;
+            let context = self.session().await?.spclient().get_context(&uri).await?;
             let mut tracks = Vec::new();
             for page in &context.pages {
                 for ct in &page.tracks {
@@ -386,7 +435,8 @@ impl Spotify {
                 "expected a spotify:playlist:... URI, got {uri}"
             )));
         };
-        let playlist = Playlist::get(&self.session, &parsed).await?;
+        let session = self.session().await?;
+        let playlist = Playlist::get(&session, &parsed).await?;
         let mut tracks = Vec::new();
         for track_uri in playlist.tracks() {
             if matches!(track_uri, SpotifyUri::Track { .. }) {
@@ -404,7 +454,8 @@ impl Spotify {
                 "expected a spotify:track:... URI, got {uri}"
             )));
         };
-        let track = Track::get(&self.session, &parsed).await?;
+        let session = self.session().await?;
+        let track = Track::get(&session, &parsed).await?;
         let isrc = track
             .external_ids
             .iter()
@@ -432,7 +483,7 @@ impl Spotify {
     /// Resolve a `context-resolve` URI (search, collection, radio) into full
     /// track metadata.
     async fn context_tracks(&self, uri: &str) -> Result<Vec<TrackInfo>, SpotifyError> {
-        let context = self.session.spclient().get_context(uri).await?;
+        let context = self.session().await?.spclient().get_context(uri).await?;
         let mut tracks = Vec::new();
         for page in &context.pages {
             for ct in &page.tracks {
@@ -459,7 +510,8 @@ impl Spotify {
         let SpotifyUri::Artist { .. } = &parsed else {
             return Err(SpotifyError::InvalidUri(format!("expected artist URI, got {uri}")));
         };
-        let artist = Artist::get(&self.session, &parsed).await?;
+        let session = self.session().await?;
+        let artist = Artist::get(&session, &parsed).await?;
         let top_uris = artist
             .top_tracks
             .0
@@ -482,7 +534,7 @@ impl Spotify {
             .take(30)
         {
             let Ok(uri) = group.to_uri() else { continue };
-            let name = match Album::get(&self.session, group).await {
+            let name = match Album::get(&session, group).await {
                 Ok(a) => a.name,
                 Err(_) => uri.clone(),
             };
@@ -501,7 +553,8 @@ impl Spotify {
         let SpotifyUri::Album { .. } = &parsed else {
             return Err(SpotifyError::InvalidUri(format!("expected album URI, got {uri}")));
         };
-        let album = Album::get(&self.session, &parsed).await?;
+        let session = self.session().await?;
+        let album = Album::get(&session, &parsed).await?;
         let mut tracks = Vec::new();
         for u in album.tracks() {
             if let Ok(uri) = u.to_uri() {
@@ -655,7 +708,7 @@ impl Spotify {
         let v = self
             .api(
                 reqwest::Method::POST,
-                &format!("/users/{}/playlists", self.session.username()),
+                &format!("/users/{}/playlists", self.username()),
                 Some(serde_json::json!({ "name": name, "public": public })),
             )
             .await?;
@@ -773,6 +826,28 @@ impl Spotify {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(test)]
+    impl Spotify {
+        pub async fn invalidate_session_for_test(&self) {
+            self.inner.session.read().await.shutdown();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Spotify login"]
+    fn reconnects_after_session_closed() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let sp = Spotify::connect(&Config::default()).await.unwrap();
+            sp.invalidate_session_for_test().await;
+            assert!(sp.inner.session.read().await.is_invalid());
+            let playlists = sp.playlists().await.expect("should reconnect transparently");
+            assert!(!playlists.is_empty());
+            assert!(!sp.inner.session.read().await.is_invalid());
+            eprintln!("auto-reconnect ok: {} playlists", playlists.len());
+        });
+    }
 
     #[test]
     #[ignore = "requires Spotify login"]

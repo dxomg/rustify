@@ -889,7 +889,7 @@ where
                     }
                 }
                 Poll::Ready(None) => {
-                    warn!("Connection to server closed.");
+                    debug!("Connection to server closed.");
                     session.shutdown();
                     return Poll::Ready(Ok(()));
                 }

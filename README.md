@@ -283,6 +283,9 @@ defaults. Example:
 - Spotify audio is never downloaded or decrypted; librespot is used only for authentication and metadata.
 - Audio streams from YouTube Music typically expire after a few hours; `rustify` resolves a fresh URL right before each track plays.
 - yt-dlp's `http_headers` (User-Agent / Referer) are forwarded when downloading the resolved audio stream.
+- If librespot's connection drops (`Connection to server closed.`), rustify
+  reconnects transparently using cached credentials on the next Spotify request
+  (and retries explicitly after connection errors in the TUI).
 - **Linux ALSA**: output uses a 4096-frame buffer and logs stream errors via
   `RUST_LOG=warn` instead of printing raw stderr. If the default ALSA device
   suspends or hits an xrun (`snd_pcm_avail_delay ... I/O error (5)`), rustify

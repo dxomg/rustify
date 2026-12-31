@@ -1320,8 +1320,29 @@ impl App {
                 self.loading = false;
                 self.resolving = false;
                 self.now_playing = None;
-                self.status = err;
+                self.status = err.clone();
                 self.status_error = true;
+                let lower = err.to_ascii_lowercase();
+                if lower.contains("connection")
+                    || lower.contains("session")
+                    || lower.contains("closed")
+                    || lower.contains("broken pipe")
+                {
+                    log::warn!("Spotify connection error ({err}); attempting reconnect");
+                    self.status = "Spotify connection lost — reconnecting…".into();
+                    let sp = self.spotify.clone();
+                    let tx2 = tx.clone();
+                    tokio::spawn(async move {
+                        match sp.reconnect().await {
+                            Ok(()) => {
+                                let _ = tx2.send(Msg::Op("Reconnected to Spotify".into()));
+                            }
+                            Err(e) => {
+                                let _ = tx2.send(Msg::OpError(format!("Spotify reconnect failed: {e}")));
+                            }
+                        }
+                    });
+                }
             }
         }
     }
