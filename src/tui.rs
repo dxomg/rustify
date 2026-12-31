@@ -73,8 +73,14 @@ struct LayoutRects {
     nav_list: Rect,
     /// Center content area (below the search bar).
     main: Rect,
-    /// Inner list/grid area inside the center pane.
-    main_list: Rect,
+    /// Exact scrollable list area (excluding column headers).
+    main_rows: Rect,
+    /// Exact quick-access card grid area (excluding the Home heading).
+    home_grid: Rect,
+    /// Clickable navigation shortcuts in the left rail.
+    nav_menu: [Rect; 4],
+    /// Clickable filter/view chips above the center content.
+    chips: [Rect; 4],
     /// Right "Now Playing / Lyrics preview" sidebar.
     right: Rect,
     /// Lyrics preview region inside the right sidebar.
@@ -513,9 +519,9 @@ impl App {
         let (col, row) = (me.column, me.row);
         let r = &self.rects;
         let in_nav_list = r.contains(r.nav_list, col, row);
-        let in_main_list = r.contains(r.main_list, col, row);
+        let in_rows = r.contains(r.main_rows, col, row);
+        let in_grid = r.contains(r.home_grid, col, row);
         let in_search = r.contains(r.search, col, row);
-        let in_lyrics = r.contains(r.lyrics_preview, col, row);
         let in_gauge = r.contains(r.gauge, col, row);
 
         match me.kind {
@@ -528,14 +534,13 @@ impl App {
                         let next = (cur + delta).clamp(0, len as isize - 1) as usize;
                         self.nav_state.select(Some(next));
                     }
-                } else if in_search || in_gauge {
-                    // no scroll action
-                } else if self.pane == Pane::Queue {
-                    self.pane = Pane::Queue;
-                    self.move_selection(delta);
-                } else {
-                    self.pane = Pane::List;
-                    self.move_selection(delta);
+                } else if in_rows || in_grid {
+                    if self.pane == Pane::Queue {
+                        self.move_selection(delta);
+                    } else {
+                        self.pane = Pane::List;
+                        self.move_selection(delta);
+                    }
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -560,7 +565,21 @@ impl App {
                     self.play_next(tx);
                     return;
                 }
-                if in_lyrics || r.contains(r.right, col, row) {
+                // Clickable navigation shortcuts.
+                for (i, rect) in r.nav_menu.iter().enumerate() {
+                    if r.contains(*rect, col, row) {
+                        self.switch_view(i, true);
+                        return;
+                    }
+                }
+                // Clickable filter/view chips.
+                for (i, rect) in r.chips.iter().enumerate() {
+                    if r.contains(*rect, col, row) {
+                        self.switch_view(i, false);
+                        return;
+                    }
+                }
+                if r.contains(r.right, col, row) {
                     if self.now_playing.is_some() {
                         self.show_lyrics = true;
                     }
@@ -568,7 +587,7 @@ impl App {
                 }
                 if in_nav_list {
                     if let Some(idx) = list_index_at(
-                        self.rects.nav_list,
+                        r.nav_list,
                         self.nav_state.offset(),
                         row,
                         self.playlists.len(),
@@ -580,11 +599,27 @@ impl App {
                     }
                     return;
                 }
-                if in_main_list {
+                if in_grid && self.pane != Pane::Queue {
+                    self.pane = Pane::List;
+                    if let Some(idx) = grid_index_at(
+                        r.home_grid,
+                        col,
+                        row,
+                        self.playlists.len(),
+                        App::home_grid_columns(r.home_grid.width),
+                        4,
+                    ) {
+                        self.list_state.select(Some(idx));
+                        if self.is_double_click(col, row) {
+                            self.activate(tx);
+                        }
+                    }
+                    return;
+                }
+                if in_rows {
                     if self.pane == Pane::Queue {
-                        self.pane = Pane::Queue;
                         if let Some(idx) = list_index_at(
-                            self.rects.main_list,
+                            r.main_rows,
                             self.queue_state.offset(),
                             row,
                             self.queue.len(),
@@ -596,28 +631,13 @@ impl App {
                         }
                     } else {
                         self.pane = Pane::List;
-                        let idx = if self.view == View::Home {
-                            grid_index_at(
-                                self.rects.main_list,
-                                col,
-                                row,
-                                self.playlists.len(),
-                                self.home_grid_columns(),
-                                4,
-                            )
-                        } else {
-                            let len = match self.view {
-                                View::Home | View::Playlists => self.playlists.len(),
-                                _ => self.tracks.len(),
-                            };
-                            list_index_at(
-                                self.rects.main_list,
-                                self.list_state.offset(),
-                                row,
-                                len,
-                            )
+                        let len = match self.view {
+                            View::Home | View::Playlists => self.playlists.len(),
+                            _ => self.tracks.len(),
                         };
-                        if let Some(idx) = idx {
+                        if let Some(idx) =
+                            list_index_at(r.main_rows, self.list_state.offset(), row, len)
+                        {
                             self.list_state.select(Some(idx));
                             if self.is_double_click(col, row) {
                                 self.activate(tx);
@@ -633,8 +653,30 @@ impl App {
         }
     }
 
-    fn home_grid_columns(&self) -> usize {
-        if self.rects.main_list.width >= 64 { 3 } else { 2 }
+    fn switch_view(&mut self, idx: usize, search_focuses_input: bool) {
+        match idx {
+            0 => {
+                self.view = View::Home;
+                self.pane = Pane::List;
+            }
+            1 => {
+                if search_focuses_input {
+                    self.editing = true;
+                } else {
+                    self.view = View::Search;
+                    self.pane = Pane::List;
+                }
+            }
+            2 => {
+                self.view = View::Playlists;
+                self.pane = Pane::List;
+            }
+            _ => self.pane = Pane::Queue,
+        }
+    }
+
+    fn home_grid_columns(width: u16) -> usize {
+        if width >= 64 { 3 } else { 2 }
     }
 
     fn seek_to_column(&mut self, col: u16) {
@@ -1115,7 +1157,7 @@ fn draw_nav(f: &mut Frame, app: &mut App, area: Rect) {
         (Some(View::Playlists), app.cfg.keys.view_playlists.clone(), "Playlists"),
         (None, app.cfg.keys.view_queue.clone(), "Queue"),
     ];
-    for (view, key, label) in nav_items {
+    for (i, (view, key, label)) in nav_items.into_iter().enumerate() {
         let active = match view {
             Some(v) => app.pane == Pane::List && app.view == v,
             None => app.pane == Pane::Queue,
@@ -1128,6 +1170,13 @@ fn draw_nav(f: &mut Frame, app: &mut App, area: Rect) {
         let key = crate::config::parse_key(&key)
             .map(crate::config::key_name)
             .unwrap_or(key);
+        // Brand occupies inner row 0; nav items follow on rows 1..=4.
+        app.rects.nav_menu[i] = Rect {
+            x: parts[0].x.saturating_add(1),
+            y: parts[0].y.saturating_add(2 + i as u16),
+            width: parts[0].width.saturating_sub(2),
+            height: 1,
+        };
         lines.push(Line::from(vec![
             Span::styled(format!(" {key:<6}"), Style::default().fg(colors.dim)),
             Span::styled(label, style),
@@ -1197,10 +1246,10 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
         },
     ]))
     .block(Block::default().borders(Borders::ALL));
-    app.rects.search = Block::default().borders(Borders::ALL).inner(parts[0]);
+    app.rects.search = parts[0];
     f.render_widget(search, parts[0]);
 
-    // Filter / view chips
+    // Filter / view chips, with exact clickable rects.
     let chips = [
         ("All", app.view == View::Home && app.pane == Pane::List),
         ("Music", matches!(app.view, View::Search | View::PlaylistTracks)),
@@ -1208,9 +1257,13 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
         ("Queue", app.pane == Pane::Queue),
     ];
     let mut spans = vec![Span::raw(" ")];
-    for (label, active) in chips {
+    let mut x = parts[1].x.saturating_add(1);
+    for (i, (label, active)) in chips.into_iter().enumerate() {
+        let text = format!(" {label} ");
+        let w = text.len() as u16;
+        app.rects.chips[i] = Rect { x, y: parts[1].y, width: w, height: 1 };
         spans.push(Span::styled(
-            format!(" {label} "),
+            text,
             if active {
                 Style::default().fg(colors.on_accent).bg(colors.accent).add_modifier(Modifier::BOLD)
             } else {
@@ -1218,12 +1271,14 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
             },
         ));
         spans.push(Span::raw(" "));
+        x = x.saturating_add(w.saturating_add(1));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), parts[1]);
 
     let content_block = Block::default().padding(ratatui::widgets::Padding::horizontal(1));
     let content = content_block.inner(parts[2]);
-    app.rects.main_list = content;
+    app.rects.main_rows = content;
+    app.rects.home_grid = content;
     f.render_widget(content_block, parts[2]);
 
     if app.pane == Pane::Queue {
@@ -1267,8 +1322,9 @@ fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
         width: area.width,
         height: area.height.saturating_sub(1),
     };
+    app.rects.home_grid = grid_area;
 
-    let cols = app.home_grid_columns().max(1);
+    let cols = App::home_grid_columns(grid_area.width).max(1);
     let card_h = 4u16;
     let max_cards = ((grid_area.height / card_h) as usize * cols).min(2 * cols);
     let count = app.playlists.len().min(max_cards);
@@ -1353,6 +1409,7 @@ fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_playlists_view(f: &mut Frame, app: &mut App, area: Rect) {
     let colors = app.colors.clone();
     let ic = *icons::icons();
+    app.rects.main_rows = area;
     let items: Vec<ListItem> = app
         .playlists
         .iter()
@@ -1390,6 +1447,7 @@ fn draw_tracks_view(f: &mut Frame, app: &mut App, area: Rect) {
         Span::styled("   ALBUM", Style::default().fg(colors.dim)),
     ]);
     let inner = Rect { x: area.x, y: area.y.saturating_add(1), width: area.width, height: area.height.saturating_sub(1) };
+    app.rects.main_rows = inner;
     f.render_widget(Paragraph::new(header), Rect { x: area.x, y: area.y, width: area.width, height: 1 });
 
     let usable = inner.width.saturating_sub(4) as usize;
@@ -1426,6 +1484,7 @@ fn draw_tracks_view(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_queue_view(f: &mut Frame, app: &mut App, area: Rect) {
     let colors = app.colors.clone();
     let ic = *icons::icons();
+    app.rects.main_rows = area;
     let items: Vec<ListItem> = app
         .queue
         .iter()
@@ -1620,32 +1679,18 @@ fn draw_player_bar(f: &mut Frame, app: &mut App, area: Rect) {
     ]);
     f.render_widget(Paragraph::new(left_line), cols[0]);
 
-    // Transport buttons with probed glyphs, plus exact clickable rects.
-    let btn_w = 7u16;
-    let gap = 2u16;
-    let total_w = btn_w * 3 + gap * 2;
-    let start_x = cols[1].x.saturating_add(cols[1].width.saturating_sub(total_w) / 2);
-    let y = cols[1].y;
-    app.rects.btn_prev = Rect { x: start_x, y, width: btn_w, height: 1 };
-    app.rects.btn_play = Rect { x: start_x.saturating_add(btn_w + gap), y, width: btn_w, height: 1 };
-    app.rects.btn_next = Rect { x: start_x.saturating_add((btn_w + gap) * 2), y, width: btn_w, height: 1 };
-    let pad = start_x.saturating_sub(cols[1].x) as usize;
-    let mut transport = vec![Span::raw(" ".repeat(pad))];
-    for (icon, key) in [
-        (ic.prev, app.rects.btn_prev),
-        (if app.player.is_paused() { ic.play } else { ic.pause }, app.rects.btn_play),
-        (ic.next, app.rects.btn_next),
-    ] {
-        let text = format!("[ {icon} ]");
-        let style = if key == app.rects.btn_play {
-            Style::default().fg(colors.on_accent).bg(colors.accent).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(colors.muted)
-        };
-        transport.push(Span::styled(text, style));
-        transport.push(Span::raw("  "));
-    }
-    f.render_widget(Paragraph::new(Line::from(transport)), cols[1]);
+    let toggle = if app.player.is_paused() { ic.play } else { ic.pause };
+    let (buttons, line) = transport_buttons(
+        cols[1],
+        ic.prev,
+        toggle,
+        ic.next,
+        colors.accent,
+        colors.on_accent,
+        colors.muted,
+    );
+    [app.rects.btn_prev, app.rects.btn_play, app.rects.btn_next] = buttons;
+    f.render_widget(Paragraph::new(line), cols[1]);
 
     let right_text = format!(
         "{} / {}   {}",
@@ -1960,6 +2005,43 @@ fn draw_help(f: &mut Frame, app: &App) {
     );
 }
 
+/// Build fixed-width transport buttons and their exact clickable rects.
+/// Each button is 6 cells wide regardless of whether the probed icon occupies
+/// 1 or 2 cells, so rendered positions and hit regions never drift.
+fn transport_buttons(
+    center: Rect,
+    prev: &str,
+    toggle: &str,
+    next: &str,
+    accent: Color,
+    on_accent: Color,
+    muted: Color,
+) -> ([Rect; 3], Line<'static>) {
+    let btn_w = 6u16;
+    let gap = 2u16;
+    let total_w = btn_w * 3 + gap * 2;
+    let start_x = center.x.saturating_add(center.width.saturating_sub(total_w) / 2);
+    let y = center.y;
+    let rects = [
+        Rect { x: start_x, y, width: btn_w, height: 1 },
+        Rect { x: start_x.saturating_add(btn_w + gap), y, width: btn_w, height: 1 },
+        Rect { x: start_x.saturating_add((btn_w + gap) * 2), y, width: btn_w, height: 1 },
+    ];
+    let pad = start_x.saturating_sub(center.x) as usize;
+    let mut spans = vec![Span::raw(" ".repeat(pad))];
+    for (i, icon) in [prev, toggle, next].into_iter().enumerate() {
+        let icon_pad = " ".repeat(2usize.saturating_sub(Span::raw(icon).width()));
+        let style = if i == 1 {
+            Style::default().fg(on_accent).bg(accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(muted)
+        };
+        spans.push(Span::styled(format!("[ {icon}{icon_pad} ]"), style));
+        spans.push(Span::raw("  "));
+    }
+    (rects, Line::from(spans))
+}
+
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
@@ -2011,12 +2093,37 @@ mod tests {
     #[test]
     fn rect_contains_checks_bounds() {
         let r = rect(2, 3, 4, 5);
-        let lr = LayoutRects { main_list: r, ..Default::default() };
+        let lr = LayoutRects { main_rows: r, ..Default::default() };
         assert!(lr.contains(r, 2, 3));
         assert!(lr.contains(r, 5, 7));
         assert!(!lr.contains(r, 6, 7));
         assert!(!lr.contains(r, 5, 8));
         assert!(!lr.contains(r, 1, 3));
+    }
+
+    #[test]
+    fn transport_buttons_align_with_hit_rects() {
+        for icons in [("⏮", "⏸", "⏭"), ("|<", "||", ">|"), ("▶", "||", "⏭")] {
+            let center = rect(10, 0, 48, 1);
+            let (rects, line) = transport_buttons(
+                center,
+                icons.0,
+                icons.1,
+                icons.2,
+                Color::Green,
+                Color::Black,
+                Color::Gray,
+            );
+            let mut x = center.x as usize + line.spans[0].width();
+            for (i, r) in rects.iter().enumerate() {
+                let span = &line.spans[1 + i * 2];
+                assert_eq!(span.width(), r.width as usize, "button {i} width");
+                assert_eq!(x, r.x as usize, "button {i} x position");
+                x += span.width() + 2;
+            }
+            let total: usize = line.spans.iter().map(|s| s.width()).sum();
+            assert!(total <= center.width as usize);
+        }
     }
 
     #[test]
