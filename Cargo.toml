@@ -38,6 +38,9 @@ urlencoding = "2"
 
 # librespot-core 0.8's build.rs expects vergen 9.0.x (vergen 9.1 is ABI-incompatible
 # with vergen-gitcl 1.0.8). Pin it so the transitive build dependency resolves correctly.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
+
 [build-dependencies]
 vergen = "=9.0.6"
 

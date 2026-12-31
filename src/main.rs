@@ -4,6 +4,7 @@ mod config;
 mod http_stream;
 mod icons;
 mod lyrics;
+mod mpris;
 mod opus_webm;
 mod player;
 mod settings_ui;

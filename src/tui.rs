@@ -7,7 +7,7 @@ use std::{
 use crossterm::{
     event::{
         self, DisableMouseCapture, EnableMouseCapture, Event as CEvent, KeyCode, KeyEventKind,
-        KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        KeyModifiers, MediaKeyCode, MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
     terminal::{
@@ -31,6 +31,7 @@ use crate::{
         key_name, Action, Config, LineStyle, LyricsFont, Source,
     },
     lyrics::{fetch as fetch_lyrics, Lyrics},
+    mpris::{MediaCommand, MediaControl, MediaState},
     player::AudioPlayer,
     settings_ui::{self, SettingsState, TextField},
     sources::{self, AudioSource},
@@ -55,6 +56,7 @@ enum Msg {
     LikedStatus(Vec<String>, Vec<bool>),
     Op(String),
     OpError(String),
+    Media(MediaCommand),
     Audio(AudioSource, TrackInfo, Option<String>),
     Lyrics(Option<Lyrics>),
     Error(String),
@@ -266,6 +268,7 @@ struct App {
     spotify: Spotify,
     http: reqwest::Client,
     player: AudioPlayer,
+    media: MediaControl,
     view: View,
     playlist_name: String,
     current_playlist_uri: Option<String>,
@@ -344,12 +347,23 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         }
     });
 
+    let (media_tx, mut media_rx) = mpsc::unbounded_channel::<MediaCommand>();
+    let media_msg_tx = tx.clone();
+    tokio::spawn(async move {
+        while let Some(cmd) = media_rx.recv().await {
+            if media_msg_tx.send(Msg::Media(cmd)).is_err() {
+                break;
+            }
+        }
+    });
+    let media = MediaControl::start(media_tx).await;
     let mut list_state = ListState::default();
     list_state.select(Some(0));
     let colors = cfg.theme.resolved();
     let volume = cfg.volume;
     let mut app = App {
         player: AudioPlayer::new(volume),
+        media,
         cfg,
         colors,
         spotify,
@@ -1128,6 +1142,103 @@ impl App {
         }
     }
 
+    fn play_previous(&mut self, tx: mpsc::UnboundedSender<Msg>) {
+        if self.player.position() > Duration::from_secs(3) {
+            self.player.seek(Duration::ZERO);
+            self.status = "Restarted".into();
+            return;
+        }
+        match self.queue_index {
+            Some(i) if i > 0 => {
+                self.queue_index = Some(i - 1);
+                self.queue_state.select(Some(i - 1));
+                self.play_current(tx);
+            }
+            _ => self.player.seek(Duration::ZERO),
+        }
+    }
+
+    /// Handle OS media keys / MPRIS commands uniformly.
+    fn handle_media_command(&mut self, cmd: MediaCommand, tx: mpsc::UnboundedSender<Msg>) {
+        match cmd {
+            MediaCommand::Play => {
+                if self.player.is_paused() && self.now_playing.is_some() {
+                    self.toggle_pause();
+                } else if self.now_playing.is_none() {
+                    self.activate(tx);
+                }
+            }
+            MediaCommand::Pause => {
+                if self.now_playing.is_some() && !self.player.is_paused() {
+                    self.toggle_pause();
+                }
+            }
+            MediaCommand::PlayPause => {
+                if self.now_playing.is_some() {
+                    self.toggle_pause();
+                } else {
+                    self.activate(tx);
+                }
+            }
+            MediaCommand::Stop => self.stop_playback(),
+            MediaCommand::Next => self.play_next(tx),
+            MediaCommand::Previous => self.play_previous(tx),
+            MediaCommand::Seek(offset_us) => {
+                let cur = self.player.position();
+                let target = if offset_us >= 0 {
+                    cur.saturating_add(Duration::from_micros(offset_us as u64))
+                } else {
+                    cur.saturating_sub(Duration::from_micros(offset_us.unsigned_abs()))
+                };
+                self.player.seek(target);
+            }
+            MediaCommand::SetPosition(us) => {
+                self.player.seek(Duration::from_micros(us.max(0) as u64));
+            }
+            MediaCommand::Volume(v) => {
+                self.player.set_volume(v as f32);
+                self.cfg.volume = v as f32;
+                self.save_cfg();
+                self.status = format!("Volume {:.0}%", v * 100.0);
+            }
+            MediaCommand::RaiseVolume | MediaCommand::LowerVolume => {
+                let delta = if matches!(cmd, MediaCommand::RaiseVolume) { 0.05 } else { -0.05 };
+                self.player.set_volume(self.player.volume() + delta);
+                self.cfg.volume = self.player.volume();
+                self.save_cfg();
+                self.status = format!("Volume {:.0}%", self.player.volume() * 100.0);
+            }
+        }
+    }
+
+    fn publish_media(&self) {
+        let status = if self.now_playing.is_none() {
+            "Stopped"
+        } else if self.player.is_paused() {
+            "Paused"
+        } else {
+            "Playing"
+        };
+        let (title, artist, album, duration_us) = match &self.now_playing {
+            Some(t) => (
+                t.name.clone(),
+                t.artist(),
+                t.album.clone(),
+                (t.duration_ms.max(0) as i64) * 1000,
+            ),
+            None => (String::new(), String::new(), String::new(), 0),
+        };
+        self.media.update(MediaState {
+            status,
+            title,
+            artist,
+            album,
+            duration_us,
+            position_us: self.player.position().as_micros().min(i64::MAX as u128) as i64,
+            volume: self.player.volume() as f64,
+        });
+    }
+
     fn stop_playback(&mut self) {
         self.player.stop();
         self.resolving = false;
@@ -1590,6 +1701,7 @@ impl App {
                 | Msg::LikedStatus(_, _)
                 | Msg::Op(_)
                 | Msg::OpError(_)
+                | Msg::Media(_)
                 | Msg::Audio(_, _, _)
                 | Msg::Lyrics(_)
         ) {
@@ -1600,7 +1712,9 @@ impl App {
             Msg::Key(CEvent::Key(key)) => self.handle_key(key, tx.clone()),
             Msg::Key(CEvent::Mouse(me)) => self.handle_mouse(me, tx.clone()),
             Msg::Key(_) => {}
+            Msg::Media(cmd) => self.handle_media_command(cmd, tx.clone()),
             Msg::Tick => {
+                self.publish_media();
                 if let Some(err) = self.player.last_error() {
                     self.status = format!("playback error: {err}");
                     self.status_error = true;
@@ -1973,6 +2087,25 @@ impl App {
     }
 
     fn handle_key(&mut self, key: crossterm::event::KeyEvent, tx: mpsc::UnboundedSender<Msg>) {
+        if let KeyCode::Media(mk) = key.code {
+            let cmd = match mk {
+                MediaKeyCode::Play => Some(MediaCommand::Play),
+                MediaKeyCode::Pause => Some(MediaCommand::Pause),
+                MediaKeyCode::PlayPause => Some(MediaCommand::PlayPause),
+                MediaKeyCode::Stop => Some(MediaCommand::Stop),
+                MediaKeyCode::TrackNext | MediaKeyCode::FastForward => Some(MediaCommand::Next),
+                MediaKeyCode::TrackPrevious | MediaKeyCode::Rewind | MediaKeyCode::Reverse => {
+                    Some(MediaCommand::Previous)
+                }
+                MediaKeyCode::RaiseVolume => Some(MediaCommand::RaiseVolume),
+                MediaKeyCode::LowerVolume => Some(MediaCommand::LowerVolume),
+                _ => None,
+            };
+            if let Some(cmd) = cmd {
+                self.handle_media_command(cmd, tx);
+            }
+            return;
+        }
         if self.overlay.is_some() {
             self.handle_overlay_key(key, tx);
             return;
