@@ -25,7 +25,7 @@ use ratatui::{
 use tokio::sync::mpsc;
 
 use crate::{
-    block_font,
+    block_font, cache,
     icons,
     config::{
         key_name, Action, Config, LineStyle, LyricsFont, Source,
@@ -55,7 +55,7 @@ enum Msg {
     LikedStatus(Vec<String>, Vec<bool>),
     Op(String),
     OpError(String),
-    Audio(AudioSource, TrackInfo),
+    Audio(AudioSource, TrackInfo, Option<String>),
     Lyrics(Option<Lyrics>),
     Error(String),
 }
@@ -227,6 +227,7 @@ struct App {
     playlist_name: String,
     current_playlist_uri: Option<String>,
     detail_title: String,
+    detail_uri: Option<String>,
     pane: Pane,
     input: String,
     editing: bool,
@@ -313,6 +314,7 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         playlist_name: String::new(),
         current_playlist_uri: None,
         detail_title: String::new(),
+        detail_uri: None,
         pane: Pane::List,
         input: String::new(),
         editing: false,
@@ -504,6 +506,7 @@ impl App {
 
     fn open_artist(&mut self, tx: mpsc::UnboundedSender<Msg>, uri: String) {
         let spotify = self.spotify.clone();
+        self.detail_uri = Some(uri.clone());
         self.view = View::Artist;
         self.pane = Pane::List;
         self.artist_tab = false;
@@ -519,6 +522,7 @@ impl App {
 
     fn open_album(&mut self, tx: mpsc::UnboundedSender<Msg>, uri: String) {
         let spotify = self.spotify.clone();
+        self.detail_uri = Some(uri.clone());
         self.view = View::Album;
         self.pane = Pane::List;
         self.status = "Loading album…".into();
@@ -542,6 +546,67 @@ impl App {
             }
             View::Artist if !self.artist_tab => self.tracks.get(self.selected()).cloned(),
             _ => None,
+        }
+    }
+
+    /// Invalidate metadata cache and reload the current view from Spotify.
+    fn refresh_metadata(&mut self, tx: mpsc::UnboundedSender<Msg>) {
+        cache::meta().invalidate(None);
+        self.status = "Refreshing Spotify metadata…".into();
+        match self.view {
+            View::Artists => self.load_artists(tx),
+            View::Albums => self.load_albums(tx),
+            View::Artist => {
+                if let Some(uri) = self.detail_uri.clone() {
+                    self.open_artist(tx, uri);
+                } else {
+                    self.load_playlists(tx);
+                }
+            }
+            View::Album => {
+                if let Some(uri) = self.detail_uri.clone() {
+                    self.open_album(tx, uri);
+                } else {
+                    self.load_playlists(tx);
+                }
+            }
+            View::Radio => {
+                if let Some(track) = self.now_playing.clone() {
+                    self.open_radio(tx, track);
+                } else {
+                    self.load_playlists(tx);
+                }
+            }
+            View::PlaylistTracks => {
+                if let Some(uri) = self.current_playlist_uri.clone() {
+                    let name = self.playlist_name.clone();
+                    let spotify = self.spotify.clone();
+                    self.spawn(tx, move || async move {
+                        spotify
+                            .playlist_tracks(&uri)
+                            .await
+                            .map(|tracks| Msg::PlaylistTracks(name, Some(uri), tracks))
+                            .map_err(|e| format!("playlist: {e}"))
+                    });
+                } else {
+                    self.load_playlists(tx);
+                }
+            }
+            _ => {
+                let pl = self.current_playlist_uri.clone();
+                let name = self.playlist_name.clone();
+                self.load_playlists(tx.clone());
+                if let Some(uri) = pl {
+                    let spotify = self.spotify.clone();
+                    self.spawn(tx, move || async move {
+                        spotify
+                            .playlist_tracks(&uri)
+                            .await
+                            .map(|tracks| Msg::PlaylistTracks(name, Some(uri), tracks))
+                            .map_err(|e| format!("playlist: {e}"))
+                    });
+                }
+            }
         }
     }
 
@@ -753,8 +818,6 @@ impl App {
         self.audio_label = "resolving…".to_string();
         self.lyrics = None;
         self.player.stop();
-        let http = self.http.clone();
-        let cfg = self.cfg.clone();
         let lyric_http = self.http.clone();
         let lyric_track = track.clone();
         let lyric_cfg = self.cfg.clone();
@@ -763,10 +826,30 @@ impl App {
             let lyrics = fetch_lyrics(&lyric_http, &lyric_track, &lyric_cfg.lyrics).await;
             let _ = lyric_tx.send(Msg::Lyrics(lyrics));
         });
+        let cache_key = cache::audio().key(
+            &track.uri,
+            &self.cfg.audio_quality.to_string(),
+            &self.cfg.source.to_string(),
+        );
+        if let Some(path) = cache::audio().get(&cache_key) {
+            self.audio_label = "cached song".to_string();
+            let cached = AudioSource {
+                url: String::new(),
+                headers: Vec::new(),
+                via: self.cfg.source,
+                label: "cached song".to_string(),
+                deezer_id: None,
+                cached_path: Some(path),
+            };
+            let _ = tx.send(Msg::Audio(cached, track, None));
+            return;
+        }
+        let http = self.http.clone();
+        let cfg = self.cfg.clone();
         tokio::spawn(async move {
             match sources::resolve(&http, &track, cfg.source, &cfg).await {
                 Ok(audio) => {
-                    let _ = tx.send(Msg::Audio(audio, track));
+                    let _ = tx.send(Msg::Audio(audio, track, Some(cache_key)));
                 }
                 Err(err) => {
                     let _ = tx.send(Msg::Error(err.to_string()));
@@ -1166,7 +1249,7 @@ impl App {
                 | Msg::LikedStatus(_, _)
                 | Msg::Op(_)
                 | Msg::OpError(_)
-                | Msg::Audio(_, _)
+                | Msg::Audio(_, _, _)
                 | Msg::Lyrics(_)
         ) {
             self.status_error = false;
@@ -1302,11 +1385,11 @@ impl App {
                     let _ = sp.playlists().await.map(|p| tx2.send(Msg::PlaylistsRefreshed(p)));
                 });
             }
-            Msg::Audio(audio, track) => {
+            Msg::Audio(audio, track, cache_key) => {
                 self.resolving = false;
                 self.audio_label = audio.label.clone();
                 self.status = format!("Playing {} — {} ({:?})", track.name, audio.label, audio.via);
-                self.player.play(audio);
+                self.player.play(audio, cache_key);
             }
             Msg::Lyrics(lyrics) => {
                 self.lyrics = lyrics;
@@ -1417,6 +1500,10 @@ impl App {
             }
             settings_ui::SettingsTab::Audio if idx == 4 || idx == 5 => {
                 let field = if idx == 4 { TextField::DzmediaUrl } else { TextField::YtdlpFormat };
+                self.settings.text_edit = Some((field, field.get(&self.cfg)));
+            }
+            settings_ui::SettingsTab::Cache if idx == 0 => {
+                let field = TextField::CacheLimit;
                 self.settings.text_edit = Some((field, field.get(&self.cfg)));
             }
             _ => {
@@ -1600,6 +1687,7 @@ impl App {
                     self.save_cfg();
                     self.status = "Lyrics offset reset".into();
                 }
+                Some(Action::RefreshMeta) => {}
                 _ => {
                     if key.code == KeyCode::Esc {
                         self.show_lyrics = false;
@@ -1749,6 +1837,7 @@ impl App {
             }
             Some(Action::RemoveFromPlaylist) => self.remove_track(tx),
             Some(Action::ContextMenu) => self.open_menu(),
+            Some(Action::RefreshMeta) => self.refresh_metadata(tx),
             Some(Action::LyricsEarlier) => {
                 self.cfg.lyrics.offset_ms -= 100;
                 self.save_cfg();

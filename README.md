@@ -134,6 +134,7 @@ preview (click it or press `l` to expand to full-screen lyrics).
 | `C` / `M` / `D` | Create / rename / delete a playlist |
 | `I` / `X` | Add selected track to a playlist / remove track from current playlist or Liked Songs |
 | `m` | Context menu for the selected track or playlist |
+| `F` | Invalidate metadata cache and refresh the current view |
 | `S` | Open the settings menu |
 | `?` | Toggle help overlay |
 | `q` | Quit |
@@ -257,6 +258,7 @@ is applied live and saved to `config.json` automatically.
 | Lyrics | Enable/disable, font, line style, case, whole-line mode, source label, context lines, sync offset, provider order |
 | Audio | Default source, audio quality, volume, auto-advance, dzmedia URL, yt-dlp format, YTM search prefix |
 | UI | Main area width percentage (`40`–`85`), mouse support, status bar, help hint |
+| Cache | Song cache limit (`512 MB` default; accepts `MB`/`GB`, `0` = off), metadata TTL hours, clear song/metadata caches |
 | Keys | Rebind any action; press a key while the row is selected, `Esc` to cancel |
 
 The same fields live under `theme`, `lyrics`, `ui`, `keys`, and top-level audio
@@ -276,6 +278,20 @@ defaults. Example:
 - **Deezer public API**: search responses are cached in memory for the session, and HTTP 429 / `Quota limit exceeded` responses are retried with backoff. Press `r` to switch to `ytm` or `preview` if Deezer throttles your IP.
 - **YouTube Music (managed yt-dlp)**: a 429 from YouTube is reported with a hint to wait or configure yt-dlp cookies. `auto` mode still falls back to Deezer previews. Delete `<config>/bin/yt-dlp(.exe)` to force an immediate re-download.
 - Run with `RUST_LOG=warn` to see which service returned the 429.
+
+## Caching
+
+- **Metadata** (tracks, playlists, Liked Songs, search, radio, artists, albums)
+  is cached persistently in `<config>/cache/meta.json` for `cache.meta_ttl_hours`
+  (default 24 hours). If a refresh fails or you're offline, the stale cache is
+  still served. Press `F` to clear the metadata cache and reload the current
+  view, or use **Settings → Cache → Clear metadata cache**.
+- **Songs** are cached to `<config>/cache/audio/` while they stream, so the
+  first play downloads and plays at the same time and later plays are instant.
+  Seeking during playback skips caching that track (no partial files). The
+  cache is capped by `cache.max_songs_mb` (default `512` MB; set `0` to disable)
+  with least-recently-used eviction. Change it in **Settings → Cache → Song
+  cache limit** (e.g. `512MB`, `1.5GB`, `2GB`, or `0`).
 
 ## Notes
 

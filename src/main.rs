@@ -1,4 +1,5 @@
 mod block_font;
+mod cache;
 mod config;
 mod http_stream;
 mod icons;
@@ -90,6 +91,7 @@ async fn run() -> Result<(), AppError> {
             println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
         }
         None => {
+            cache::init(&cfg)?;
             let spotify = match Spotify::connect(&cfg).await {
                 Ok(s) => s,
                 Err(SpotifyError::NotLoggedIn) => {

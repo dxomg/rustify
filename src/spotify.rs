@@ -11,10 +11,10 @@ use librespot_core::{
 };
 use librespot_metadata::{Album, Artist, Metadata, Playlist, Track};
 use librespot_oauth::{OAuthClientBuilder, OAuthError, OAuthToken};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
-use crate::config::{Config, ConfigError};
+use crate::{cache, config::{Config, ConfigError}};
 
 const OAUTH_SCOPES: &[&str] = &[
     "streaming",
@@ -116,7 +116,7 @@ fn save_auth(auth: &Auth) -> Result<(), SpotifyError> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackInfo {
     pub uri: String,
     pub name: String,
@@ -156,7 +156,7 @@ impl TrackInfo {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArtistView {
     pub name: String,
     pub top_tracks: Vec<TrackInfo>,
@@ -164,7 +164,7 @@ pub struct ArtistView {
     pub albums: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlbumView {
     pub name: String,
     pub artist: String,
@@ -276,6 +276,36 @@ impl Spotify {
         })
     }
 
+    /// Fetch through the persistent metadata cache (with stale fallback).
+    async fn cached<T, F, Fut>(&self, key: &str, fetch: F) -> Result<T, SpotifyError>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnOnce(Spotify) -> Fut,
+        Fut: std::future::Future<Output = Result<T, SpotifyError>>,
+    {
+        let ttl = self.inner.cfg.cache.meta_ttl_hours.saturating_mul(3600);
+        if ttl > 0 {
+            if let Some(v) = cache::meta().get::<T>(key, ttl) {
+                return Ok(v);
+            }
+        }
+        match fetch(self.clone()).await {
+            Ok(v) => {
+                if ttl > 0 {
+                    cache::meta().set(key, &v);
+                }
+                Ok(v)
+            }
+            Err(e) => {
+                if let Some(v) = cache::meta().get_stale::<T>(key) {
+                    log::warn!("using stale metadata cache for {key}: {e}");
+                    return Ok(v);
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Return a live session, transparently reconnecting if librespot closed
     /// the connection (`Connection to server closed.` / `session.shutdown()`).
     async fn session(&self) -> Result<tokio::sync::RwLockReadGuard<'_, Session>, SpotifyError> {
@@ -311,6 +341,13 @@ impl Spotify {
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<TrackInfo>, SpotifyError> {
+        let key = format!("search:{}", query.trim().to_ascii_lowercase());
+        let query = query.to_string();
+        self.cached(&key, |sp| async move { sp.search_uncached(&query).await })
+            .await
+    }
+
+    async fn search_uncached(&self, query: &str) -> Result<Vec<TrackInfo>, SpotifyError> {
         let encoded = query
             .trim()
             .split_whitespace()
@@ -338,7 +375,16 @@ impl Spotify {
     }
 
     pub async fn playlists(&self) -> Result<Vec<(String, String)>, SpotifyError> {
+        let key = format!("playlists:{}", self.username());
         let user = self.username();
+        self.cached(&key, |sp| async move {
+            let user = user;
+            sp.playlists_uncached(&user).await
+        })
+        .await
+    }
+
+    async fn playlists_uncached(&self, user: &str) -> Result<Vec<(String, String)>, SpotifyError> {
         let endpoint = format!(
             "/playlist/v2/user/{user}/rootlist?decorate=revision,attributes,length,owner,capabilities,status_code&from=0&length=200"
         );
@@ -410,6 +456,15 @@ impl Spotify {
                 })?
         };
 
+        let key = format!("playlist_tracks:{uri}");
+        let uri_for_cache = uri.clone();
+        self.cached(&key, |sp| async move {
+            sp.playlist_tracks_uncached(&uri_for_cache).await
+        })
+        .await
+    }
+
+    async fn playlist_tracks_uncached(&self, uri: &str) -> Result<Vec<TrackInfo>, SpotifyError> {
         // Liked Songs / collections are resolved through context-resolve, then
         // enriched with full track metadata (context pages only contain URIs).
         if uri.ends_with(":collection") {
@@ -429,7 +484,7 @@ impl Spotify {
         }
 
         let parsed = SpotifyUri::from_uri(&uri)
-            .map_err(|_| SpotifyError::InvalidUri(uri.clone()))?;
+            .map_err(|_| SpotifyError::InvalidUri(uri.to_string()))?;
         let SpotifyUri::Playlist { .. } = &parsed else {
             return Err(SpotifyError::InvalidUri(format!(
                 "expected a spotify:playlist:... URI, got {uri}"
@@ -447,6 +502,13 @@ impl Spotify {
     }
 
     pub async fn track_info(&self, uri: &str) -> Result<TrackInfo, SpotifyError> {
+        let key = format!("track:{uri}");
+        let uri_owned = uri.to_string();
+        self.cached(&key, |sp| async move { sp.track_info_uncached(&uri_owned).await })
+            .await
+    }
+
+    async fn track_info_uncached(&self, uri: &str) -> Result<TrackInfo, SpotifyError> {
         let parsed =
             SpotifyUri::from_uri(uri).map_err(|_| SpotifyError::InvalidUri(uri.to_string()))?;
         let SpotifyUri::Track { .. } = &parsed else {
@@ -501,11 +563,21 @@ impl Spotify {
     /// Spotify's song radio for a track (recommendations seeded by that track).
     pub async fn track_radio(&self, track: &TrackInfo) -> Result<Vec<TrackInfo>, SpotifyError> {
         let id = track.uri.rsplit(':').next().unwrap_or("");
-        self.context_tracks(&format!("spotify:radio:track:{id}")).await
+        let uri = format!("spotify:radio:track:{id}");
+        let key = format!("radio:{id}");
+        self.cached(&key, |sp| async move { sp.context_tracks(&uri).await })
+            .await
     }
 
     /// Artist overview: top tracks plus album/single titles.
     pub async fn artist_view(&self, uri: &str) -> Result<ArtistView, SpotifyError> {
+        let key = format!("artist:{uri}");
+        let uri_owned = uri.to_string();
+        self.cached(&key, |sp| async move { sp.artist_view_uncached(&uri_owned).await })
+            .await
+    }
+
+    async fn artist_view_uncached(&self, uri: &str) -> Result<ArtistView, SpotifyError> {
         let parsed = SpotifyUri::from_uri(uri).map_err(|_| SpotifyError::InvalidUri(uri.into()))?;
         let SpotifyUri::Artist { .. } = &parsed else {
             return Err(SpotifyError::InvalidUri(format!("expected artist URI, got {uri}")));
@@ -549,6 +621,13 @@ impl Spotify {
 
     /// Album overview with full track metadata.
     pub async fn album_view(&self, uri: &str) -> Result<AlbumView, SpotifyError> {
+        let key = format!("album:{uri}");
+        let uri_owned = uri.to_string();
+        self.cached(&key, |sp| async move { sp.album_view_uncached(&uri_owned).await })
+            .await
+    }
+
+    async fn album_view_uncached(&self, uri: &str) -> Result<AlbumView, SpotifyError> {
         let parsed = SpotifyUri::from_uri(uri).map_err(|_| SpotifyError::InvalidUri(uri.into()))?;
         let SpotifyUri::Album { .. } = &parsed else {
             return Err(SpotifyError::InvalidUri(format!("expected album URI, got {uri}")));
@@ -778,6 +857,11 @@ impl Spotify {
 
     /// Followed artists as (name, uri) pairs.
     pub async fn followed_artists(&self) -> Result<Vec<(String, String)>, SpotifyError> {
+        self.cached("followed_artists", |sp| async move { sp.followed_artists_uncached().await })
+            .await
+    }
+
+    async fn followed_artists_uncached(&self) -> Result<Vec<(String, String)>, SpotifyError> {
         let v = self
             .api(reqwest::Method::GET, "/me/followed?type=artist&limit=50", None)
             .await?;
@@ -799,6 +883,11 @@ impl Spotify {
 
     /// Saved albums as (name, uri) pairs (with artist name appended).
     pub async fn saved_albums(&self) -> Result<Vec<(String, String)>, SpotifyError> {
+        self.cached("saved_albums", |sp| async move { sp.saved_albums_uncached().await })
+            .await
+    }
+
+    async fn saved_albums_uncached(&self) -> Result<Vec<(String, String)>, SpotifyError> {
         let v = self
             .api(reqwest::Method::GET, "/me/albums?limit=50", None)
             .await?;

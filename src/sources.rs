@@ -24,6 +24,8 @@ pub struct AudioSource {
     /// Deezer track ID when the URL is a BF_CBC_STRIPE-encrypted full track
     /// (used to derive the Blowfish decryption key).
     pub deezer_id: Option<u64>,
+    /// Local cached audio file to play instead of fetching `url`.
+    pub cached_path: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Error)]
@@ -355,6 +357,7 @@ async fn deezer_full(
         via: Source::Deezer,
         label: format!("Deezer full track (id {})", dz.id),
         deezer_id: None,
+        cached_path: None,
     })
 }
 
@@ -458,6 +461,7 @@ async fn dzmedia(
                 via: Source::Deezer,
                 label: format!("Deezer full track via dzmedia (id {})", dz.id),
                 deezer_id: Some(dz.id),
+                cached_path: None,
             });
         }
         last_err = "empty stream URL".to_string();
@@ -491,6 +495,7 @@ async fn deezer_preview(
         via: Source::Preview,
         label: "Deezer 30s preview (official API)".to_string(),
         deezer_id: None,
+        cached_path: None,
     })
 }
 
@@ -642,6 +647,7 @@ async fn ytm(track: &TrackInfo, cfg: &Config) -> Result<AudioSource, SourceError
         via: Source::Ytm,
         label,
         deezer_id: None,
+        cached_path: None,
     })
 }
 

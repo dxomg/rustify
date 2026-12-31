@@ -18,6 +18,7 @@ pub enum SettingsTab {
     Lyrics,
     Audio,
     Ui,
+    Cache,
     Keys,
 }
 
@@ -27,6 +28,7 @@ impl SettingsTab {
         SettingsTab::Lyrics,
         SettingsTab::Audio,
         SettingsTab::Ui,
+        SettingsTab::Cache,
         SettingsTab::Keys,
     ];
 
@@ -36,6 +38,7 @@ impl SettingsTab {
             Self::Lyrics => "Lyrics",
             Self::Audio => "Audio",
             Self::Ui => "UI",
+            Self::Cache => "Cache",
             Self::Keys => "Keys",
         }
     }
@@ -63,6 +66,7 @@ pub enum TextField {
     BarBg,
     YtdlpFormat,
     DzmediaUrl,
+    CacheLimit,
 }
 
 impl TextField {
@@ -78,6 +82,7 @@ impl TextField {
             Self::BarBg => "bar background (#rrggbb)",
             Self::YtdlpFormat => "yt-dlp -f format",
             Self::DzmediaUrl => "dzmedia URL (blank = off)",
+            Self::CacheLimit => "song cache limit (MB or GB, 0 = off)",
         }
     }
 
@@ -93,6 +98,7 @@ impl TextField {
             Self::BarBg => cfg.theme.bar_bg.clone().unwrap_or_default(),
             Self::YtdlpFormat => cfg.ytdlp_format.clone().unwrap_or_default(),
             Self::DzmediaUrl => cfg.dzmedia_url.clone().unwrap_or_default(),
+            Self::CacheLimit => crate::cache::format_size_mb(cfg.cache.max_songs_mb),
         }
     }
 
@@ -110,6 +116,11 @@ impl TextField {
             Self::BarBg => cfg.theme.bar_bg = opt,
             Self::YtdlpFormat => cfg.ytdlp_format = opt,
             Self::DzmediaUrl => cfg.dzmedia_url = opt,
+            Self::CacheLimit => {
+                cfg.cache.max_songs_mb =
+                    opt.as_deref().and_then(crate::cache::parse_size_mb).unwrap_or(0);
+                crate::cache::set_audio_limit(cfg.cache.max_songs_mb);
+            }
         }
     }
 }
@@ -129,6 +140,7 @@ impl SettingsTab {
             Self::Lyrics => 10,
             Self::Audio => 7,
             Self::Ui => 4,
+            Self::Cache => 4,
             Self::Keys => Action::ALL.len(),
         }
     }
@@ -189,6 +201,34 @@ fn row(cfg: &Config, tab: SettingsTab, idx: usize) -> Option<(String, String, Op
             1 => ("mouse support".into(), on_off(cfg.ui.mouse), None),
             2 => ("status bar".into(), on_off(cfg.ui.show_status_bar), None),
             3 => ("help hint".into(), on_off(cfg.ui.show_help_hint), None),
+            _ => return None,
+        },
+        SettingsTab::Cache => match idx {
+            0 => (
+                "song cache limit".into(),
+                format!(
+                    "{} ({} used, {} songs)",
+                    crate::cache::format_size_mb(cfg.cache.max_songs_mb),
+                    crate::cache::format_bytes(crate::cache::audio().usage_bytes()),
+                    crate::cache::audio().file_count()
+                ),
+                Some(TextField::CacheLimit),
+            ),
+            1 => (
+                "metadata TTL".into(),
+                if cfg.cache.meta_ttl_hours == 0 {
+                    "off".into()
+                } else {
+                    format!("{} hours", cfg.cache.meta_ttl_hours)
+                },
+                None,
+            ),
+            2 => ("clear song cache".into(), "(Enter)".into(), None),
+            3 => (
+                "clear metadata cache".into(),
+                format!("({} entries)", crate::cache::meta().len()),
+                None,
+            ),
             _ => return None,
         },
         SettingsTab::Keys => {
@@ -296,6 +336,22 @@ pub fn cycle(cfg: &mut Config, tab: SettingsTab, idx: usize, dir: i32) -> Option
             }
             None
         }
+        SettingsTab::Cache => match idx {
+            1 => {
+                cfg.cache.meta_ttl_hours =
+                    (cfg.cache.meta_ttl_hours as i64 + dir as i64 * 6).clamp(0, 720) as u64;
+                None
+            }
+            2 => {
+                crate::cache::audio().clear();
+                None
+            }
+            3 => {
+                crate::cache::meta().invalidate(None);
+                None
+            }
+            _ => field,
+        },
         SettingsTab::Keys => None,
     }
 }

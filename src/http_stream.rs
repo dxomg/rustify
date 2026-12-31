@@ -451,6 +451,7 @@ mod tests {
             via: crate::config::Source::Deezer,
             label: "Deezer full track via dzmedia".into(),
             deezer_id: Some(3129775),
+            cached_path: None,
         };
         let mut stream = HttpStream::open(&source, Some(3129775)).unwrap();
         assert!(stream.total_len().unwrap_or(0) > 100_000);
@@ -528,6 +529,7 @@ mod tests {
             via: crate::config::Source::Deezer,
             label: "dzmedia".into(),
             deezer_id: Some(3129775),
+            cached_path: None,
         };
         let mut stream = HttpStream::open(&source, Some(3129775)).unwrap();
         let mut actual = Vec::new();

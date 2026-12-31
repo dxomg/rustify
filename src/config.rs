@@ -289,6 +289,24 @@ impl Default for LyricsSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct CacheSettings {
+    /// Maximum megabytes of downloaded songs to keep (0 disables song caching).
+    pub max_songs_mb: u64,
+    /// Hours before cached Spotify metadata is refreshed (0 disables metadata caching).
+    pub meta_ttl_hours: u64,
+}
+
+impl Default for CacheSettings {
+    fn default() -> Self {
+        Self {
+            max_songs_mb: 512,
+            meta_ttl_hours: 24,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UiSettings {
     /// Left pane width percentage (20..80).
     pub layout_split: u16,
@@ -346,6 +364,7 @@ pub struct KeyBindings {
     pub add_to_playlist: String,
     pub remove_from_playlist: String,
     pub context_menu: String,
+    pub refresh_meta: String,
     pub lyrics_offset_earlier: String,
     pub lyrics_offset_later: String,
     pub lyrics_offset_reset: String,
@@ -387,6 +406,7 @@ impl Default for KeyBindings {
             add_to_playlist: "I".into(),
             remove_from_playlist: "X".into(),
             context_menu: "m".into(),
+            refresh_meta: "F".into(),
             lyrics_offset_earlier: ",".into(),
             lyrics_offset_later: ".".into(),
             lyrics_offset_reset: "0".into(),
@@ -429,6 +449,7 @@ pub enum Action {
     AddToPlaylist,
     RemoveFromPlaylist,
     ContextMenu,
+    RefreshMeta,
     LyricsEarlier,
     LyricsLater,
     LyricsReset,
@@ -469,6 +490,7 @@ impl Action {
         Action::AddToPlaylist,
         Action::RemoveFromPlaylist,
         Action::ContextMenu,
+        Action::RefreshMeta,
         Action::LyricsEarlier,
         Action::LyricsLater,
         Action::LyricsReset,
@@ -509,6 +531,7 @@ impl Action {
             Self::AddToPlaylist => "add selected track to playlist",
             Self::RemoveFromPlaylist => "remove track from playlist / Liked Songs",
             Self::ContextMenu => "context menu for selected item",
+            Self::RefreshMeta => "refresh cached metadata / current view",
             Self::LyricsEarlier => "lyrics -100ms",
             Self::LyricsLater => "lyrics +100ms",
             Self::LyricsReset => "lyrics offset reset",
@@ -553,6 +576,7 @@ impl KeyBindings {
             Action::AddToPlaylist => &self.add_to_playlist,
             Action::RemoveFromPlaylist => &self.remove_from_playlist,
             Action::ContextMenu => &self.context_menu,
+            Action::RefreshMeta => &self.refresh_meta,
             Action::LyricsEarlier => &self.lyrics_offset_earlier,
             Action::LyricsLater => &self.lyrics_offset_later,
             Action::LyricsReset => &self.lyrics_offset_reset,
@@ -594,6 +618,7 @@ impl KeyBindings {
             Action::AddToPlaylist => self.add_to_playlist = value,
             Action::RemoveFromPlaylist => self.remove_from_playlist = value,
             Action::ContextMenu => self.context_menu = value,
+            Action::RefreshMeta => self.refresh_meta = value,
             Action::LyricsEarlier => self.lyrics_offset_earlier = value,
             Action::LyricsLater => self.lyrics_offset_later = value,
             Action::LyricsReset => self.lyrics_offset_reset = value,
@@ -715,6 +740,8 @@ pub struct Config {
     pub lyrics: LyricsSettings,
     /// Layout and UI behavior.
     pub ui: UiSettings,
+    /// Metadata and song caching.
+    pub cache: CacheSettings,
 }
 
 impl Default for Config {
@@ -736,6 +763,7 @@ impl Default for Config {
             keys: KeyBindings::default(),
             lyrics: LyricsSettings::default(),
             ui: UiSettings::default(),
+            cache: CacheSettings::default(),
         }
     }
 }
@@ -834,6 +862,9 @@ mod tests {
         assert_eq!(cfg.keys.toggle_like, "L");
         assert_eq!(cfg.keys.view_artists, "4");
         assert_eq!(cfg.keys.context_menu, "m");
+        assert_eq!(cfg.keys.refresh_meta, "F");
+        assert_eq!(cfg.cache.max_songs_mb, 512);
+        assert_eq!(cfg.cache.meta_ttl_hours, 24);
         assert_eq!(cfg.lyrics.providers, vec!["deezer", "lrclib"]);
         assert_eq!(cfg.ui.layout_split, 68);
     }

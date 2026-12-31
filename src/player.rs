@@ -1,4 +1,6 @@
 use std::{
+    fs,
+    io::{self, Read, Seek, SeekFrom},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -9,7 +11,12 @@ use std::{
 use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
 use thiserror::Error;
 
-use crate::{http_stream::HttpStream, opus_webm::WebmOpusSource, sources::AudioSource};
+use crate::{
+    cache::{self, CacheTicket},
+    http_stream::HttpStream,
+    opus_webm::WebmOpusSource,
+    sources::AudioSource,
+};
 
 #[derive(Debug, Error)]
 pub enum PlayerError {
@@ -129,7 +136,7 @@ impl AudioPlayer {
 
     /// Start downloading and playing `source` on a background thread.
     /// Returns immediately; poll `is_done()` / `position()` from the UI loop.
-    pub fn play(&self, source: AudioSource) {
+    pub fn play(&self, source: AudioSource, cache_key: Option<String>) {
         self.inner.done.store(false, Ordering::SeqCst);
         self.inner.paused.store(false, Ordering::SeqCst);
         if let Ok(mut e) = self.inner.error.lock() {
@@ -137,7 +144,7 @@ impl AudioPlayer {
         }
         let inner = self.inner.clone();
         std::thread::spawn(move || {
-            if let Err(err) = play_inner(&inner, &source) {
+            if let Err(err) = play_inner(&inner, &source, cache_key) {
                 if let Ok(mut e) = inner.error.lock() {
                     *e = Some(err.to_string());
                 }
@@ -147,31 +154,77 @@ impl AudioPlayer {
     }
 }
 
-/// Create a decoder for `source` (WebM/Opus or anything Symphonia supports).
-fn open_decoder(source: &AudioSource) -> Result<Box<dyn Source<Item = f32> + Send>, PlayerError> {
-    // YouTube Music's highest-bitrate audio is Opus inside WebM. Symphonia
-    // has an MKV demuxer but no Opus decoder, so use our pure-Rust
-    // WebM/Opus source directly for those streams.
+/// Input stream used by decoders: local cached file, HTTP stream, or an HTTP
+/// stream that is simultaneously mirrored into the song cache.
+enum AudioInput {
+    File(fs::File),
+    Http(HttpStream),
+    Caching(cache::CachedReader<HttpStream>),
+}
+
+impl Read for AudioInput {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::File(r) => r.read(buf),
+            Self::Http(r) => r.read(buf),
+            Self::Caching(r) => r.read(buf),
+        }
+    }
+}
+
+impl Seek for AudioInput {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::File(r) => r.seek(pos),
+            Self::Http(r) => r.seek(pos),
+            Self::Caching(r) => r.seek(pos),
+        }
+    }
+}
+
+/// Create a decoder for `source` (WebM/Opus or anything Symphonia supports),
+/// optionally mirroring the stream into the song cache.
+fn open_decoder(
+    source: &AudioSource,
+    cache_key: Option<String>,
+) -> Result<(Box<dyn Source<Item = f32> + Send>, Option<CacheTicket>), PlayerError> {
+    let (input, total, ticket) = reopen_input(source, cache_key)?;
+
     let is_webm = source.label.contains("(webm)");
     if is_webm {
-        let stream = HttpStream::open(source, source.deezer_id)?;
-        let len = stream.total_len();
-        return Ok(Box::new(WebmOpusSource::open(stream, len)?));
+        return Ok((Box::new(WebmOpusSource::open(input, total)?), ticket));
     }
-    let stream = HttpStream::open(source, source.deezer_id)?;
-    let total = stream.total_len();
-    let mut builder = Decoder::builder().with_data(stream);
+    let mut builder = Decoder::builder().with_data(input);
     if let Some(len) = total {
         builder = builder.with_byte_len(len);
     }
     match builder.build() {
-        Ok(decoder) => Ok(Box::new(decoder)),
+        Ok(decoder) => Ok((Box::new(decoder), ticket)),
         Err(rodio::decoder::DecoderError::UnrecognizedFormat) => {
-            let stream = HttpStream::open(source, source.deezer_id)?;
-            let len = stream.total_len();
-            Ok(Box::new(WebmOpusSource::open(stream, len)?))
+            // Retry as WebM/Opus with a fresh input.
+            let (input, total, ticket) = reopen_input(source, None)?;
+            Ok((Box::new(WebmOpusSource::open(input, total)?), ticket))
         }
         Err(err) => Err(err.into()),
+    }
+}
+
+fn reopen_input(
+    source: &AudioSource,
+    cache_key: Option<String>,
+) -> Result<(AudioInput, Option<u64>, Option<CacheTicket>), PlayerError> {
+    if let Some(path) = &source.cached_path {
+        let file = fs::File::open(path)?;
+        let len = file.metadata().ok().map(|m| m.len());
+        return Ok((AudioInput::File(file), len, None));
+    }
+    let stream = HttpStream::open(source, source.deezer_id)?;
+    let len = stream.total_len();
+    if let Some(key) = cache_key {
+        let (reader, ticket) = cache::CachedReader::new(stream, cache::audio(), key)?;
+        Ok((AudioInput::Caching(reader), len, Some(ticket)))
+    } else {
+        Ok((AudioInput::Http(stream), len, None))
     }
 }
 
@@ -197,13 +250,23 @@ fn open_sink(
     Ok(sink)
 }
 
-fn play_inner(inner: &Inner, source: &AudioSource) -> Result<(), PlayerError> {
+fn play_inner(
+    inner: &Inner,
+    source: &AudioSource,
+    cache_key: Option<String>,
+) -> Result<(), PlayerError> {
     let mut resume_at = Duration::ZERO;
     let mut last_err = String::new();
+    let mut ticket: Option<CacheTicket> = None;
     for attempt in 0..4 {
+        if let Some(t) = ticket.take() {
+            t.abort(cache::audio());
+        }
         let errored = Arc::new(AtomicBool::new(false));
-        let playable = open_decoder(source)?;
-        let mut sink = match open_sink(errored.clone()) {
+        let (playable, new_ticket) =
+            open_decoder(source, if resume_at.is_zero() { cache_key.clone() } else { None })?;
+        ticket = new_ticket;
+        let sink = match open_sink(errored.clone()) {
             Ok(sink) => sink,
             Err(err) => {
                 last_err = err.to_string();
@@ -226,15 +289,15 @@ fn play_inner(inner: &Inner, source: &AudioSource) -> Result<(), PlayerError> {
         }
         *inner.player.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? = Some(player);
 
-        let mut recovery_pos = None;
-        loop {
+        let recovery_pos = loop {
             if errored.load(Ordering::SeqCst) {
-                recovery_pos = inner
+                let pos = inner
                     .player
                     .lock()
                     .ok()
                     .and_then(|g| g.as_ref().map(|p| p.get_pos()));
-                break;
+                *inner.player.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? = None;
+                break pos;
             }
             let empty = inner
                 .player
@@ -247,11 +310,13 @@ fn play_inner(inner: &Inner, source: &AudioSource) -> Result<(), PlayerError> {
                 inner.paused.store(false, Ordering::SeqCst);
                 inner.done.store(true, Ordering::SeqCst);
                 drop(sink);
+                if let Some(t) = ticket.take() {
+                    t.commit(cache::audio());
+                }
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(80));
-        }
-        *inner.player.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? = None;
+        };
         drop(sink);
         if let Some(pos) = recovery_pos {
             resume_at = pos;
@@ -260,10 +325,16 @@ fn play_inner(inner: &Inner, source: &AudioSource) -> Result<(), PlayerError> {
             log::warn!("audio stream interrupted; recreating sink and resuming at {resume_at:?}");
             std::thread::sleep(Duration::from_millis(250 * (attempt + 1) as u64));
         } else {
+            if let Some(t) = ticket.take() {
+                t.abort(cache::audio());
+            }
             return Err(PlayerError::Sink(format!(
                 "audio output failed repeatedly ({last_err})"
             )));
         }
+    }
+    if let Some(t) = ticket.take() {
+        t.abort(cache::audio());
     }
     Ok(())
 }
@@ -272,6 +343,48 @@ fn play_inner(inner: &Inner, source: &AudioSource) -> Result<(), PlayerError> {
 mod tests {
     use super::*;
     use crate::config::Source;
+
+    #[test]
+    #[ignore = "requires network access to Deezer"]
+    fn caches_streamed_audio_to_disk() {
+        use std::io::Read;
+
+        let client = reqwest::blocking::Client::new();
+        let search: serde_json::Value = client
+            .get("https://api.deezer.com/search/track")
+            .query(&[("q", r#"artist:"Daft Punk" track:"Around the World""#), ("limit", "1")])
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let url = search["data"][0]["preview"].as_str().unwrap().to_string();
+        let source = AudioSource {
+            url,
+            headers: Vec::new(),
+            via: Source::Preview,
+            label: "Deezer 30s preview".into(),
+            deezer_id: None,
+            cached_path: None,
+        };
+        let dir = std::env::temp_dir().join(format!("rustify-audio-cache-{}", cache::now_secs()));
+        let ac = cache::AudioCache::for_test(dir.clone(), 16);
+        let (mut reader, ticket) =
+            cache::CachedReader::new(HttpStream::open(&source, None).unwrap(), &ac, "preview".into())
+                .unwrap();
+        let mut cached = Vec::new();
+        reader.read_to_end(&mut cached).unwrap();
+        drop(reader);
+        ticket.commit(&ac);
+
+        let saved = fs::read(dir.join("preview.audio")).unwrap();
+        assert_eq!(saved, cached);
+        assert!(saved.len() > 100_000);
+        Decoder::builder()
+            .with_data(fs::File::open(dir.join("preview.audio")).unwrap())
+            .build()
+            .expect("cached audio should decode");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     #[ignore = "requires network access to Deezer"]
@@ -293,6 +406,7 @@ mod tests {
             via: Source::Preview,
             label: "Deezer 30s preview".into(),
             deezer_id: None,
+            cached_path: None,
         };
         let mut stream = HttpStream::open(&source, None).unwrap();
         let mut head = [0u8; 4];
@@ -343,6 +457,7 @@ mod tests {
             via: Source::Ytm,
             label: "YouTube Music audio".into(),
             deezer_id: None,
+            cached_path: None,
         };
         let stream = HttpStream::open(&source, None).unwrap();
         Decoder::builder()
@@ -391,6 +506,7 @@ mod tests {
             via: Source::Ytm,
             label: format!("YouTube Music audio ({})", info["ext"].as_str().unwrap_or("?")),
             deezer_id: None,
+            cached_path: None,
         };
         eprintln!("best format: {} {}", source.label, info["acodec"].as_str().unwrap_or("?"));
         let stream = HttpStream::open(&source, None).unwrap();
@@ -455,6 +571,7 @@ mod tests {
             via: Source::Deezer,
             label: "Deezer full track via dzmedia".into(),
             deezer_id: Some(3129775),
+            cached_path: None,
         };
         let stream = HttpStream::open(&source, Some(3129775)).unwrap();
         assert!(stream.total_len().unwrap_or(0) > 100_000); // full track, not a 30s preview
