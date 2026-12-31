@@ -95,6 +95,8 @@ struct YtdlpInfo {
     #[serde(default)]
     ext: Option<String>,
     #[serde(default)]
+    acodec: Option<String>,
+    #[serde(default)]
     http_headers: Option<std::collections::HashMap<String, String>>,
 }
 
@@ -558,23 +560,16 @@ pub async fn ytdlp_binary(cfg: &Config) -> Result<PathBuf, SourceError> {
     Ok(path)
 }
 
-async fn ytm(track: &TrackInfo, cfg: &Config) -> Result<AudioSource, SourceError> {
-    let binary = ytdlp_binary(cfg).await?;
-    let artist = track.artists.first().cloned().unwrap_or_default();
-    let query = format!("{}:{artist} - {}", cfg.ytm_search_prefix, track.name);
-    let format = cfg
-        .ytdlp_format
-        .clone()
-        .unwrap_or_else(|| cfg.audio_quality.ytdlp_format().to_string());
-    let output = tokio::process::Command::new(&binary)
-        .args([
-            "--no-playlist",
-            "--no-warnings",
-            "-f",
-            &format,
-            "-j",
-            &query,
-        ])
+/// Container extensions Symphonia (via rodio) can actually demux/decode.
+/// WebM/Opus is deliberately excluded: Symphonia has no Matroska/WebM reader.
+const DECODABLE_EXTS: &[&str] = &[
+    "m4a", "mp4", "m4b", "mp3", "ogg", "opus", "flac", "wav", "aac", "aiff", "aif",
+];
+const SAFE_YTDLP_FORMAT: &str = "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[ext=m4a]";
+
+async fn run_ytdlp(binary: &std::path::Path, query: &str, format: &str) -> Result<YtdlpInfo, SourceError> {
+    let output = tokio::process::Command::new(binary)
+        .args(["--no-playlist", "--no-warnings", "-f", format, "-j", query])
         .output()
         .await
         .map_err(|err| SourceError::YtdlpSpawn {
@@ -593,7 +588,46 @@ async fn ytm(track: &TrackInfo, cfg: &Config) -> Result<AudioSource, SourceError
             stderr: format!("{stderr}{hint}"),
         });
     }
-    let info: YtdlpInfo = serde_json::from_slice(&output.stdout)?;
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+async fn ytm(track: &TrackInfo, cfg: &Config) -> Result<AudioSource, SourceError> {
+    let binary = ytdlp_binary(cfg).await?;
+    let artist = track.artists.first().cloned().unwrap_or_default();
+    let query = format!("{}:{artist} - {}", cfg.ytm_search_prefix, track.name);
+    let format = cfg
+        .ytdlp_format
+        .clone()
+        .unwrap_or_else(|| cfg.audio_quality.ytdlp_format().to_string());
+    let mut info = run_ytdlp(&binary, &query, &format).await?;
+    // If a custom format or YouTube's format ordering yielded an undecodable
+    // container (typically WebM/Opus), retry with an MP4/AAC-only selector.
+    let decodable = info
+        .ext
+        .as_deref()
+        .is_some_and(|e| DECODABLE_EXTS.contains(&e.to_ascii_lowercase().as_str()));
+    if !decodable {
+        log::warn!(
+            "yt-dlp returned unsupported container {:?}; retrying with {}",
+            info.ext,
+            SAFE_YTDLP_FORMAT
+        );
+        info = run_ytdlp(&binary, &query, SAFE_YTDLP_FORMAT).await?;
+        let still_bad = info
+            .ext
+            .as_deref()
+            .is_some_and(|e| !DECODABLE_EXTS.contains(&e.to_ascii_lowercase().as_str()));
+        if still_bad {
+            return Err(SourceError::YtdlpFailed {
+                status: "unsupported audio format".into(),
+                stderr: format!(
+                    "yt-dlp returned {}.{} which cannot be decoded; set audio_quality to high or a custom ytdlp_format that selects m4a/mp3",
+                    info.ext.as_deref().unwrap_or("?"),
+                    info.acodec.as_deref().unwrap_or("?")
+                ),
+            });
+        }
+    }
     let headers = info
         .http_headers
         .map(|h| h.into_iter().collect())

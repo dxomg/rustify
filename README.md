@@ -176,10 +176,14 @@ Set `"audio_quality": "low" | "medium" | "high" | "best"` in `config.json`, or p
 
 | Quality | YouTube Music (yt-dlp format) | dzmedia formats | `{quality}` hint |
 | --- | --- | --- | --- |
-| `low` | `worstaudio[acodec!=none]/worstaudio` | `MP3_64` | `128` |
-| `medium` | `bestaudio[abr<=130]/bestaudio[ext=m4a]/bestaudio` | `MP3_128` | `320` |
-| `high` (default) | `bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio` | `MP3_320`, `MP3_256` | `320` |
-| `best` | `bestaudio/bestaudio[ext=m4a]` (often Opus/WebM) | `FLAC`, `MP3_320`, `MP3_256` | `flac` |
+| `low` | `worstaudio[ext=m4a]/worstaudio[ext=mp3]/bestaudio[ext=m4a]` | `MP3_64` | `128` |
+| `medium` | `bestaudio[abr<=130][ext=m4a]/bestaudio[abr<=130][ext=mp3]/bestaudio[ext=m4a]` | `MP3_128` | `320` |
+| `high` (default) | `bestaudio[abr<=192][ext=m4a]/bestaudio[abr<=192][ext=mp3]/bestaudio[ext=m4a]` | `MP3_320`, `MP3_256` | `320` |
+| `best` | `bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[ext=m4a]` | `FLAC`, `MP3_320`, `MP3_256` | `flac` |
+
+All YTM selectors prefer MP4/AAC (`m4a`) or MP3 because Symphonia has no
+WebM/Matroska demuxer; if yt-dlp still returns an unsupported container,
+rustify automatically retries with an `m4a`-only format.
 
 Deezer's official API always returns its fixed 30-second preview; quality settings apply to YouTube Music, dzmedia, and a configured Deezer full-track endpoint. Set `"ytdlp_format": "<yt-dlp -f selector>"` in `config.json` to override the selector completely.
 

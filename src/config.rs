@@ -78,13 +78,15 @@ impl AudioQuality {
         }
     }
 
-    /// yt-dlp format selector for audio-only streams.
+    /// yt-dlp format selector for audio-only streams. Prefer containers that
+    /// Symphonia can decode (MP4/AAC and MP3); Symphonia has no WebM demuxer,
+    /// and unqualified `bestaudio` often selects WebM/Opus on YouTube Music.
     pub fn ytdlp_format(self) -> &'static str {
         match self {
-            Self::Low => "worstaudio[acodec!=none]/worstaudio",
-            Self::Medium => "bestaudio[abr<=130]/bestaudio[ext=m4a]/bestaudio",
-            Self::High => "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
-            Self::Best => "bestaudio/bestaudio[ext=m4a]",
+            Self::Low => "worstaudio[ext=m4a]/worstaudio[ext=mp3]/bestaudio[ext=m4a]",
+            Self::Medium => "bestaudio[abr<=130][ext=m4a]/bestaudio[abr<=130][ext=mp3]/bestaudio[ext=m4a]",
+            Self::High => "bestaudio[abr<=192][ext=m4a]/bestaudio[abr<=192][ext=mp3]/bestaudio[ext=m4a]",
+            Self::Best => "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[ext=m4a]",
         }
     }
 
@@ -706,6 +708,11 @@ mod tests {
         assert_eq!(AudioQuality::Best.next(), AudioQuality::Low);
         assert!("bogus".parse::<AudioQuality>().is_err());
         assert!(AudioQuality::Best.ytdlp_format().starts_with("bestaudio"));
+        for q in [AudioQuality::Low, AudioQuality::Medium, AudioQuality::High, AudioQuality::Best] {
+            let f = q.ytdlp_format();
+            assert!(!f.contains("webm"), "quality {q} selects undecodable webm");
+            assert!(f.contains("m4a"), "quality {q} should prefer m4a");
+        }
     }
 
     #[test]

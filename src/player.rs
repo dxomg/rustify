@@ -241,7 +241,7 @@ mod tests {
                 "--no-playlist",
                 "--no-warnings",
                 "-f",
-                "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
+                crate::config::AudioQuality::High.ytdlp_format(),
                 "-j",
                 "ytsearch1:Daft Punk - Around the World",
             ])
@@ -269,6 +269,55 @@ mod tests {
             .with_data(stream)
             .build()
             .expect("valid ytm audio");
+    }
+
+    #[test]
+    #[ignore = "requires network access and yt-dlp"]
+    fn streams_and_decodes_ytm_best_quality() {
+        use crate::config::{AudioQuality, Config};
+
+        let cfg = Config {
+            audio_quality: AudioQuality::Best,
+            ..Default::default()
+        };
+        let bin = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(crate::sources::ytdlp_binary(&cfg))
+            .unwrap();
+        let out = std::process::Command::new(bin)
+            .args([
+                "--no-playlist",
+                "--no-warnings",
+                "-f",
+                AudioQuality::Best.ytdlp_format(),
+                "-j",
+                "ytsearch1:AC/DC - Thunderstruck",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let headers = info["http_headers"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let source = AudioSource {
+            url: info["url"].as_str().unwrap().to_string(),
+            headers,
+            via: Source::Ytm,
+            label: format!("YouTube Music audio ({})", info["ext"].as_str().unwrap_or("?")),
+            deezer_id: None,
+        };
+        eprintln!("best format: {} {}", source.label, info["acodec"].as_str().unwrap_or("?"));
+        let stream = HttpStream::open(&source, None).unwrap();
+        Decoder::builder()
+            .with_data(stream)
+            .build()
+            .expect("valid ytm best audio");
     }
 
     #[test]
