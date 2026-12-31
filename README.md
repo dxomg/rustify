@@ -1,0 +1,244 @@
+# rustify
+
+A tiny Rust **TUI** music player: **Spotify for login + metadata**, **Deezer / YouTube Music for audio**, with a built-in audio-only player (rodio / Symphonia). No video, no Spotify audio decryption.
+
+Inspired by [librespot](https://github.com/librespot-org/librespot), [echo-deezer-extension](https://github.com/LuftVerbot/echo-deezer-extension), and [Eco-Youtube_Music](https://github.com/Abhishek890/Eco-Youtube_Music).
+
+```
+Spotify (librespot-oauth PKCE + librespot spclient) ──► title / artist / album / ISRC / playlists / Liked Songs / search
+                              │
+                              ├─► Deezer official API ──► 30s preview MP3 (or your own full-track endpoint)
+                              └─► yt-dlp (YouTube Music) ──► full-length audio-only stream
+                                        │
+                                        ▼
+                                 rodio (audio output)
+```
+
+Spotify metadata is read through librespot's own `spclient` protocol rather than
+`api.spotify.com`, so **Free and Premium accounts both work** and the shared
+Web API client ID's 429 rate limits don't apply. `vendor/librespot-core` is a
+small local patch of `librespot-core 0.8.0` that removes its `exit(1)` on
+non-Premium accounts (this client never plays Spotify audio).
+
+## Requirements
+
+- **Spotify account** (Free or Premium).
+- **No external tools to install** — rustify automatically downloads a standalone `yt-dlp` binary on first run into its config directory (`<config>/bin/yt-dlp.exe` on Windows, `<config>/bin/yt-dlp` on Unix) and refreshes it every 14 days. Depending on your region you may still need to supply YouTube cookies via yt-dlp's config (e.g. `%APPDATA%\yt-dlp\cookies.txt`).
+- Rust toolchain (1.85+). On Windows, either MSVC Build Tools or the GNU toolchain plus MinGW `dlltool.exe`.
+
+## Build
+
+```sh
+cargo build --release
+```
+
+> Note for this workspace: no MSVC linker is installed, so builds here use
+> `cargo +stable-x86_64-pc-windows-gnu build` with
+> `RUSTFLAGS="-C linker=rust-lld.exe"` and MinGW binutils' `dlltool.exe`
+> on `PATH` (extracted under `%LOCALAPPDATA%\rustify-tools\mingw64\bin`).
+> `Cargo.lock` pins `vergen = 9.0.6` for `librespot-core`'s build script.
+> `RUST_LOG=info` shows Spotify/HTTP diagnostics.
+
+## First run
+
+```sh
+rustify login   # opens Spotify's OAuth PKCE consent page in your browser
+rustify         # launches the full-screen TUI
+```
+
+`rustify login` stores the OAuth access + refresh token in your platform config
+directory (`%APPDATA%\rustify\config\auth.json` on Windows,
+`~/.config/rustify/auth.json` on Linux/macOS), refreshes it automatically, and
+also caches reusable librespot credentials (`credentials.json`).
+
+Alternatives:
+- `rustify login --token <spotify_access_token>`
+- `rustify login --client-id <id>` (if you have your own Spotify OAuth app; its redirect URI must match `http://127.0.0.1:8989/login`)
+
+Other utility commands: `rustify logout`, `rustify whoami`, `rustify config`.
+
+## TUI layout
+
+```
+ rustify   Spotify metadata ▸ Deezer / YouTube Music       [source: Auto]
+┌─────────────────────────────────────────┬──────────────────────────┐
+│ Playlists (2)                           │ Queue (3)                │
+│ ▸ 1. Liked Songs                        │ ▶ Song — Artist          │
+│   2. OLD SCHOOL Radio                   │   Next Song — Artist     │
+│                                         │                          │
+└─────────────────────────────────────────┴──────────────────────────┘
+┌ Search (press / to type) ───────────────────────────────────────────┐
+│ ❯ daft punk                                                          │
+└──────────────────────────────────────────────────────────────────────┘
+┌ Now Playing ─────────────────────────────────────────────────────────┐
+│ ▶ Around the World — Daft Punk   [Deezer 30s preview (official API)] │
+│ ██████████░░░░░░░░░░░  00:17/07:09  vol 85%                         │
+└──────────────────────────────────────────────────────────────────────┘
+ Loading 2 playlist(s) — / to search   |   ? help   q quit
+```
+
+**Liked Songs** is always listed first, followed by playlists from your Spotify
+rootlist. Selecting either loads its tracks with full metadata.
+
+## Keybindings
+
+| Key | Action |
+| --- | --- |
+| `/` | Focus Spotify search input (`Enter` searches, `Esc` cancels) |
+| `Enter` | Play selected track, or open selected playlist / Liked Songs |
+| `a` | Append selected track to the queue |
+| `1` / `2` / `3` | Search results / Playlists / Queue |
+| `Tab` | Switch pane focus between list and queue |
+| `j`/`k` or `↑`/`↓` | Move selection |
+| `Space` | Pause / resume |
+| `n` / `s` | Next track / stop |
+| `+` / `-` | Volume up / down |
+| `r` | Cycle audio source (`auto` → `deezer` → `ytm` → `preview`) |
+| `Q` | Cycle audio quality (`low` → `medium` → `high` → `best`), saved to config |
+| `l` | Toggle synced lyrics view (`Esc` or click to close) |
+| `,` / `.` / `0` | Lyrics sync −100 ms / +100 ms / reset (in lyrics view) |
+| `S` | Open the settings menu |
+| `?` | Toggle help overlay |
+| `q` | Quit |
+
+Every key above (except the built-in `j`/`k` aliases) can be rebound in the
+**Keys** tab of the settings menu; changes are saved to `config.json` immediately.
+
+### Mouse
+
+| Action | Effect |
+| --- | --- |
+| Click a row | Select the item (left list or queue) |
+| Double-click a row | Play the track / open the playlist |
+| Scroll wheel | Move selection in the hovered pane |
+| Click the search box | Focus search input and type |
+| Click the Now Playing line | Pause / resume |
+| Click or drag the progress bar | Seek within the current track |
+| Click anywhere | Close the help overlay or lyrics view |
+
+Source strategies:
+- `auto` (default): dzmedia full-track proxy → your configured Deezer full-track endpoint → yt-dlp (YouTube Music) → official Deezer 30s preview.
+- `deezer`: dzmedia full-track proxy → your configured Deezer full-track endpoint → official Deezer 30s preview.
+- `ytm`: YouTube Music via yt-dlp only.
+- `preview`: official Deezer 30s preview only (no yt-dlp or dzmedia needed).
+
+## Optional: full-length Deezer audio
+
+Deezer's public API only provides **30-second previews** without Deezer authentication. The Echo Deezer extension gets full FLAC/320k streams from a third-party `dzmedia` server; rustify ships one out of the box.
+
+### dzmedia (default, no setup needed)
+
+`config.json` has `dzmedia_url` set to a public instance by default. This gives full-length MP3/FLAC streams with no account or token required:
+
+```json
+{ "dzmedia_url": "https://lufts-dzmedia.fly.dev" }
+```
+
+Set it to `null` to disable dzmedia and fall back to the other strategies. Quality is mapped from `audio_quality` (low → MP3_64, medium → MP3_128, high → MP3_320, best → FLAC/MP3_320).
+
+### Custom Deezer endpoint
+
+If you operate your own Deezer stream resolver, configure a URL template in `config.json`:
+
+```json
+{
+  "deezer_full_url_template": "https://your-server.example/track/{id}?token={token}",
+  "deezer_token": "your-token"
+}
+```
+
+Placeholders: `{id}`, `{token}`, `{title}`, `{artist}`, `{isrc}`, `{quality}` (URL-encoded; `quality` is `128`, `320`, or `flac` depending on `audio_quality`).
+The endpoint should return either a JSON object with a `"url"` (or `"stream_url"`) field or a plain stream URL. Track IDs come from Deezer's official search API, matched against the Spotify metadata by title, artist, and duration.
+
+### Audio quality
+
+Set `"audio_quality": "low" | "medium" | "high" | "best"` in `config.json`, or press `Q` in the TUI to cycle it (saved automatically):
+
+| Quality | YouTube Music (yt-dlp format) | dzmedia formats | `{quality}` hint |
+| --- | --- | --- | --- |
+| `low` | `worstaudio[acodec!=none]/worstaudio` | `MP3_64` | `128` |
+| `medium` | `bestaudio[abr<=130]/bestaudio[ext=m4a]/bestaudio` | `MP3_128` | `320` |
+| `high` (default) | `bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio` | `MP3_320`, `MP3_256` | `320` |
+| `best` | `bestaudio/bestaudio[ext=m4a]` (often Opus/WebM) | `FLAC`, `MP3_320`, `MP3_256` | `flac` |
+
+Deezer's official API always returns its fixed 30-second preview; quality settings apply to YouTube Music, dzmedia, and a configured Deezer full-track endpoint. Set `"ytdlp_format": "<yt-dlp -f selector>"` in `config.json` to override the selector completely.
+
+Other `config.json` keys: `spotify_client_id`, `oauth_port` (default `8989`), `ytdlp_binary` (optional: set to `yt-dlp` to use one on `PATH`, or an absolute path to your own binary; when `null`, rustify manages its own download), `ytm_search_prefix` (default `ytsearch1`, try `ytmusicsearch1` for YouTube Music-specific search), `dzmedia_url` (default `https://lufts-dzmedia.fly.dev`; set `null` to disable), `volume` (`0.0`–`1.0`).
+
+## Synced lyrics
+
+Press `l` while a track is playing to show time-synced lyrics, inspired by
+[mgtaco/terminal-lyrics](https://github.com/mgtaco/terminal-lyrics). The active
+line is highlighted and, when word timings are available, the current word is
+highlighted too. Lyrics are looked up automatically when a track starts (from
+Spotify title, artist, album, and duration) and cached for the session.
+
+Providers, in priority order (configurable via `lyrics.providers` or the **Lyrics** settings tab):
+- **Deezer via lrcmux** (`api.lrcmux.dev/get`) — word-synced lyrics sourced from Musixmatch/Deezer, matched against track metadata and duration.
+- **LRCLIB** (`lrclib.net/api/get` + `/api/search`) — line-synced LRC or plain lyrics when word timings aren't available.
+
+Lyrics appearance and sync can be customized in the settings menu or in `config.json`:
+
+```json
+"lyrics": {
+  "enabled": true,
+  "font": "normal",
+  "line_style": "highlight",
+  "case": "as_written",
+  "whole_lines": false,
+  "show_source": true,
+  "context_lines": 4,
+  "offset_ms": 0,
+  "providers": ["deezer", "lrclib"]
+}
+```
+
+| Field | Values | Effect |
+| --- | --- | --- |
+| `font` | `normal`, `compact`, `block` | `block` renders giant half-block pixel letters (`▀ ▄ █`) for the active line |
+| `line_style` | `highlight`, `reveal`, `brighten`, `plain` | How the active line progresses as the song plays |
+| `case` | `as_written`, `lower`, `upper` | Letter case of displayed lyrics |
+| `whole_lines` | `true` / `false` | Highlight the whole active line instead of individual words |
+| `context_lines` | `0`–`20` | Lines of context around the active line |
+| `offset_ms` | `-10000`–`10000` | Global sync offset; adjust with `,` / `.` / `0` in the lyrics view |
+
+## Customization (settings menu)
+
+Press `S` to open the full-screen settings menu. Use `↑`/`↓` (or `j`/`k`) to
+select a row, `←`/`→` (or `-`/`+`) to change it, `Enter` to edit a text/key
+field, `Tab` / `Shift+Tab` to switch sections, and `Esc` to close. Every change
+is applied live and saved to `config.json` automatically.
+
+| Section | What you can customize |
+| --- | --- |
+| Theme | 8 presets (`default`, `dracula`, `nord`, `gruvbox`, `tokyo-night`, `solarized`, `rose-pine`, `monochrome`) plus per-slot `#rrggbb` overrides (`accent`, `highlight`, `info`, `fg`, `muted`, `dim`, `error`, `bar_bg`) and reset |
+| Lyrics | Enable/disable, font, line style, case, whole-line mode, source label, context lines, sync offset, provider order |
+| Audio | Default source, audio quality, volume, auto-advance, dzmedia URL, yt-dlp format, YTM search prefix |
+| UI | List/queue split percentage (`20`–`80`), mouse support, status bar, help hint |
+| Keys | Rebind any action; press a key while the row is selected, `Esc` to cancel |
+
+The same fields live under `theme`, `lyrics`, `ui`, `keys`, and top-level audio
+keys in `config.json`. Old config files keep working: all new sections have
+defaults. Example:
+
+```json
+"theme": { "name": "dracula", "accent": "#ff79c6" },
+"ui": { "layout_split": 60, "mouse": true, "show_status_bar": true, "show_help_hint": true },
+"keys": { "toggle_lyrics": "L", "settings": "S" },
+"auto_advance": true,
+"source": "auto"
+```
+
+## Rate limits (429)
+
+- **Deezer public API**: search responses are cached in memory for the session, and HTTP 429 / `Quota limit exceeded` responses are retried with backoff. Press `r` to switch to `ytm` or `preview` if Deezer throttles your IP.
+- **YouTube Music (managed yt-dlp)**: a 429 from YouTube is reported with a hint to wait or configure yt-dlp cookies. `auto` mode still falls back to Deezer previews. Delete `<config>/bin/yt-dlp(.exe)` to force an immediate re-download.
+- Run with `RUST_LOG=warn` to see which service returned the 429.
+
+## Notes
+
+- Audio is **streamed**, not downloaded in full: `HttpStream` reads chunks on demand via HTTP, resumes dropped connections with Range requests, and keeps at most ~8 MB buffered for seeking (click/drag the progress bar uses HTTP Range). Full-length Deezer streams (from `dzmedia_url`) are `BF_CBC_STRIPE`-encrypted — `HttpStream` derives the per-track Blowfish key from the Deezer track ID and decrypts encrypted 2048-byte stripes transparently as they're read, aligning all Range requests to stripe boundaries.
+- Spotify audio is never downloaded or decrypted; librespot is used only for authentication and metadata.
+- Audio streams from YouTube Music typically expire after a few hours; `rustify` resolves a fresh URL right before each track plays.
+- yt-dlp's `http_headers` (User-Agent / Referer) are forwarded when downloading the resolved audio stream.
+- Use this only for personal, local playback and respect the terms of service of the platforms involved.

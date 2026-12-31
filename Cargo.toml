@@ -1,0 +1,45 @@
+[package]
+name = "rustify"
+version = "0.1.0"
+edition = "2021"
+description = "TUI Spotify client that plays matched tracks from Deezer / YouTube Music"
+license = "MIT"
+
+[[bin]]
+name = "rustify"
+path = "src/main.rs"
+
+[dependencies]
+blowfish = "0.10"
+byteorder = "1"
+cipher = "0.5"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+directories = "6"
+env_logger = "0.11"
+hex = "0.4"
+http = "1"
+librespot-core = "0.8.0"
+librespot-metadata = "0.8.0"
+librespot-oauth = "0.8.0"
+log = "0.4"
+md-5 = "0.10"
+ratatui = "0.30"
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-all"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-util", "io-std", "sync", "signal", "time"] }
+urlencoding = "2"
+
+# librespot-core 0.8's build.rs expects vergen 9.0.x (vergen 9.1 is ABI-incompatible
+# with vergen-gitcl 1.0.8). Pin it so the transitive build dependency resolves correctly.
+[build-dependencies]
+vergen = "=9.0.6"
+
+# Metadata-only local patch: allow Free accounts to connect (no Spotify audio is
+# used), and avoid the shared Web API client ID's 429 rate limits by using
+# librespot's spclient protocol instead.
+[patch.crates-io]
+librespot-core = { path = "vendor/librespot-core" }
