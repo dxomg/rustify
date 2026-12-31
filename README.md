@@ -85,6 +85,11 @@ sidebar, and a full-width bottom player bar.
   Status message   |   S settings   l lyrics   ? help
 ```
 
+Icons are chosen by probing the active terminal font's glyph coverage at
+startup (`ttf-parser` reads the console font on Windows or `fc-match` on Unix):
+Unicode media symbols are used when the font contains them, with per-icon ASCII
+fallbacks so no tofu boxes appear.
+
 The Home view shows a quick-access grid of your playlists plus a tips card;
 press `Enter` or double-click a card to open it. **Liked Songs** is always
 listed first, followed by playlists from your Spotify rootlist. The right

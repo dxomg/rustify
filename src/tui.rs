@@ -25,6 +25,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     block_font,
+    icons,
     config::{
         key_name, Action, Config, LineStyle, LyricsFont, Source,
     },
@@ -1093,6 +1094,7 @@ fn draw(f: &mut Frame, app: &mut App) {
 /// Left rail: brand + navigation shortcuts + scrollable playlist library.
 fn draw_nav(f: &mut Frame, app: &mut App, area: Rect) {
     let colors = app.colors.clone();
+    let ic = *icons::icons();
     let parts = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(8), Constraint::Min(3)])
@@ -1105,7 +1107,7 @@ fn draw_nav(f: &mut Frame, app: &mut App, area: Rect) {
                 .bg(colors.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" *", Style::default().fg(colors.accent)),
+        Span::styled(format!(" {}", ic.brand), Style::default().fg(colors.accent)),
     ])];
     let nav_items: [(Option<View>, String, &str); 4] = [
         (Some(View::Home), app.cfg.keys.view_home.clone(), "Home"),
@@ -1146,7 +1148,7 @@ fn draw_nav(f: &mut Frame, app: &mut App, area: Rect) {
         .iter()
         .enumerate()
         .map(|(i, (name, _))| {
-            let cover = if i == 0 { "<3" } else { "*" };
+            let cover = if i == 0 { ic.liked } else { ic.playlist };
             let playing = app.playlist_name.eq(name) && app.now_playing.is_some();
             ListItem::new(Line::from(vec![
                 Span::styled(
@@ -1163,13 +1165,14 @@ fn draw_nav(f: &mut Frame, app: &mut App, area: Rect) {
     let list = List::new(items)
         .block(lib_block)
         .highlight_style(Style::default().bg(colors.bar_bg).add_modifier(Modifier::BOLD))
-        .highlight_symbol(">");
+        .highlight_symbol(format!("{} ", ic.selected));
     f.render_stateful_widget(list, parts[1], &mut app.nav_state);
 }
 
 /// Center column: top search bar, view chips, and the active view's content.
 fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
     let colors = app.colors.clone();
+    let ic = *icons::icons();
     let parts = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Length(1), Constraint::Min(3)])
@@ -1182,7 +1185,7 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
     };
     let search_key = app.cfg.keys.search.clone();
     let search = Paragraph::new(Line::from(vec![
-        Span::styled(" >  ", input_style),
+        Span::styled(format!(" {}  ", ic.search), input_style),
         Span::styled(&app.input, Style::default().fg(colors.fg)),
         if app.editing {
             Span::styled("█", Style::default().fg(colors.info))
@@ -1248,6 +1251,7 @@ fn truncate(s: &str, max: usize) -> String {
 /// Spotify-inspired Home view: quick-access playlist cards plus a "Getting started" panel.
 fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
     let colors = app.colors.clone();
+    let ic = *icons::icons();
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -1290,7 +1294,7 @@ fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
         let bg = if active { colors.bar_bg } else { Color::Reset };
         let cover = Line::from(vec![
             Span::styled(
-                format!(" {:>3} ", if idx == 0 { "<3" } else { "*" }),
+                format!(" {:>3} ", if idx == 0 { ic.liked } else { ic.playlist }),
                 Style::default().fg(colors.on_accent).bg(tile_color).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
@@ -1348,6 +1352,7 @@ fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_playlists_view(f: &mut Frame, app: &mut App, area: Rect) {
     let colors = app.colors.clone();
+    let ic = *icons::icons();
     let items: Vec<ListItem> = app
         .playlists
         .iter()
@@ -1356,7 +1361,7 @@ fn draw_playlists_view(f: &mut Frame, app: &mut App, area: Rect) {
             ListItem::new(Line::from(vec![
                 Span::styled(format!(" {:>2}. ", i + 1), Style::default().fg(colors.dim)),
                 Span::styled(
-                    if i == 0 { "<3 " } else { "*  " },
+                    format!("{:<3} ", if i == 0 { ic.liked } else { ic.playlist }),
                     Style::default().fg(if i == 0 { colors.highlight } else { colors.accent }),
                 ),
                 Span::styled(name.clone(), Style::default().fg(colors.fg)),
@@ -1366,12 +1371,13 @@ fn draw_playlists_view(f: &mut Frame, app: &mut App, area: Rect) {
     let list = List::new(items)
         .block(Block::default().title(" Playlists ").borders(Borders::NONE))
         .highlight_style(Style::default().bg(colors.bar_bg).add_modifier(Modifier::BOLD))
-        .highlight_symbol("> ");
+        .highlight_symbol(format!("{} ", ic.selected));
     f.render_stateful_widget(list, area, &mut app.list_state);
 }
 
 fn draw_tracks_view(f: &mut Frame, app: &mut App, area: Rect) {
     let colors = app.colors.clone();
+    let ic = *icons::icons();
     let title = if app.view == View::Search {
         format!(" Search results ({}) ", app.tracks.len())
     } else {
@@ -1396,7 +1402,7 @@ fn draw_tracks_view(f: &mut Frame, app: &mut App, area: Rect) {
         .enumerate()
         .map(|(i, t)| {
             let playing = app.now_playing.as_ref().is_some_and(|np| np.uri == t.uri);
-            let marker = if playing { "> " } else { "  " };
+            let marker = if playing { format!("{} ", ic.playing) } else { "  ".into() };
             ListItem::new(Line::from(vec![
                 Span::styled(format!("{:>3} ", i + 1), Style::default().fg(colors.dim)),
                 Span::styled(marker, Style::default().fg(colors.accent)),
@@ -1413,18 +1419,23 @@ fn draw_tracks_view(f: &mut Frame, app: &mut App, area: Rect) {
     let list = List::new(items)
         .block(Block::default().title(title).borders(Borders::NONE))
         .highlight_style(Style::default().bg(colors.bar_bg).add_modifier(Modifier::BOLD))
-        .highlight_symbol("> ");
+        .highlight_symbol(format!("{} ", ic.selected));
     f.render_stateful_widget(list, inner, &mut app.list_state);
 }
 
 fn draw_queue_view(f: &mut Frame, app: &mut App, area: Rect) {
     let colors = app.colors.clone();
+    let ic = *icons::icons();
     let items: Vec<ListItem> = app
         .queue
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            let marker = if app.queue_index == Some(i) { "> " } else { "  " };
+            let marker = if app.queue_index == Some(i) {
+                format!("{} ", ic.playing)
+            } else {
+                "  ".into()
+            };
             ListItem::new(Line::from(vec![
                 Span::styled(format!("{:>3} ", i + 1), Style::default().fg(colors.dim)),
                 Span::styled(marker, Style::default().fg(colors.accent)),
@@ -1436,13 +1447,14 @@ fn draw_queue_view(f: &mut Frame, app: &mut App, area: Rect) {
     let list = List::new(items)
         .block(Block::default().title(" Queue ").borders(Borders::NONE))
         .highlight_style(Style::default().bg(colors.bar_bg).add_modifier(Modifier::BOLD))
-        .highlight_symbol("> ");
+        .highlight_symbol(format!("{} ", ic.selected));
     f.render_stateful_widget(list, area, &mut app.queue_state);
 }
 
 /// Right sidebar: stylized "cover art", track details, and live lyrics preview.
 fn draw_right_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     let colors = app.colors.clone();
+    let ic = *icons::icons();
     let parts = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(12), Constraint::Min(4)])
@@ -1455,7 +1467,7 @@ fn draw_right_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     let mut rows: Vec<Line> = Vec::new();
     if let Some(track) = &app.now_playing {
         // Stylized block-letter cover art from the track's first word.
-        let word = track.name.split_whitespace().next().unwrap_or("*");
+        let word = track.name.split_whitespace().next().unwrap_or(ic.brand);
         let glyph_rows = block_font::render(word, Style::default().fg(colors.accent));
         let width = np.width.max(1) as usize;
         for r in glyph_rows {
@@ -1541,6 +1553,7 @@ fn draw_right_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
 /// Bottom full-width player bar with transport controls and seek bar.
 fn draw_player_bar(f: &mut Frame, app: &mut App, area: Rect) {
     let colors = app.colors.clone();
+    let ic = *icons::icons();
     let parts = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Length(1)])
@@ -1563,7 +1576,13 @@ fn draw_player_bar(f: &mut Frame, app: &mut App, area: Rect) {
             let pos = app.player.position();
             let total = track.duration_ms.max(1) as u64;
             let ratio = (pos.as_millis() as f64 / total as f64).clamp(0.0, 1.0);
-            let state = if app.player.is_done() { "…" } else if app.player.is_paused() { "||" } else { ">" };
+            let state = if app.player.is_done() {
+                "…"
+            } else if app.player.is_paused() {
+                ic.pause
+            } else {
+                ic.play
+            };
             (
                 state.to_string(),
                 track.name.clone(),
@@ -1601,7 +1620,7 @@ fn draw_player_bar(f: &mut Frame, app: &mut App, area: Rect) {
     ]);
     f.render_widget(Paragraph::new(left_line), cols[0]);
 
-    // Transport buttons: [ |< ]  [ || / > ]  [ >| ], with exact clickable rects.
+    // Transport buttons with probed glyphs, plus exact clickable rects.
     let btn_w = 7u16;
     let gap = 2u16;
     let total_w = btn_w * 3 + gap * 2;
@@ -1612,8 +1631,12 @@ fn draw_player_bar(f: &mut Frame, app: &mut App, area: Rect) {
     app.rects.btn_next = Rect { x: start_x.saturating_add((btn_w + gap) * 2), y, width: btn_w, height: 1 };
     let pad = start_x.saturating_sub(cols[1].x) as usize;
     let mut transport = vec![Span::raw(" ".repeat(pad))];
-    for (txt, key) in [(" |< ", app.rects.btn_prev), (if app.player.is_paused() { " > " } else { " || " }, app.rects.btn_play), (" >| ", app.rects.btn_next)] {
-        let text = format!("[{txt}]");
+    for (icon, key) in [
+        (ic.prev, app.rects.btn_prev),
+        (if app.player.is_paused() { ic.play } else { ic.pause }, app.rects.btn_play),
+        (ic.next, app.rects.btn_next),
+    ] {
+        let text = format!("[ {icon} ]");
         let style = if key == app.rects.btn_play {
             Style::default().fg(colors.on_accent).bg(colors.accent).add_modifier(Modifier::BOLD)
         } else {

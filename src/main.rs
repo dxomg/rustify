@@ -1,6 +1,7 @@
 mod block_font;
 mod config;
 mod http_stream;
+mod icons;
 mod lyrics;
 mod player;
 mod settings_ui;
