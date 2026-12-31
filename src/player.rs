@@ -6,10 +6,10 @@ use std::{
     time::Duration,
 };
 
-use rodio::{Decoder, DeviceSinkBuilder, Player};
+use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
 use thiserror::Error;
 
-use crate::{http_stream::HttpStream, sources::AudioSource};
+use crate::{http_stream::HttpStream, opus_webm::WebmOpusSource, sources::AudioSource};
 
 #[derive(Debug, Error)]
 pub enum PlayerError {
@@ -148,13 +148,31 @@ impl AudioPlayer {
 }
 
 fn play_inner(inner: &Inner, source: &AudioSource) -> Result<(), PlayerError> {
-    let stream = HttpStream::open(source, source.deezer_id)?;
-    let total = stream.total_len();
-    let mut builder = Decoder::builder().with_data(stream);
-    if let Some(len) = total {
-        builder = builder.with_byte_len(len);
-    }
-    let decoder = builder.build()?;
+    // YouTube Music's highest-bitrate audio is Opus inside WebM. Symphonia
+    // has an MKV demuxer but no Opus decoder, so use our pure-Rust
+    // WebM/Opus source directly for those streams.
+    let is_webm = source.label.contains("(webm)");
+    let playable: Box<dyn Source<Item = f32> + Send> = if is_webm {
+        let stream = HttpStream::open(source, source.deezer_id)?;
+        let len = stream.total_len();
+        Box::new(WebmOpusSource::open(stream, len)?)
+    } else {
+        let stream = HttpStream::open(source, source.deezer_id)?;
+        let total = stream.total_len();
+        let mut builder = Decoder::builder().with_data(stream);
+        if let Some(len) = total {
+            builder = builder.with_byte_len(len);
+        }
+        match builder.build() {
+            Ok(decoder) => Box::new(decoder),
+            Err(rodio::decoder::DecoderError::UnrecognizedFormat) => {
+                let stream = HttpStream::open(source, source.deezer_id)?;
+                let len = stream.total_len();
+                Box::new(WebmOpusSource::open(stream, len)?)
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
 
     let mut sink = DeviceSinkBuilder::open_default_sink()
         .map_err(|e| PlayerError::Sink(e.to_string()))?;
@@ -166,7 +184,7 @@ fn play_inner(inner: &Inner, source: &AudioSource) -> Result<(), PlayerError> {
     if inner.paused.load(Ordering::SeqCst) {
         player.pause();
     }
-    player.append(decoder);
+    player.append(playable);
 
     *inner.player.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? = Some(player);
     loop {
@@ -314,10 +332,22 @@ mod tests {
         };
         eprintln!("best format: {} {}", source.label, info["acodec"].as_str().unwrap_or("?"));
         let stream = HttpStream::open(&source, None).unwrap();
-        Decoder::builder()
-            .with_data(stream)
-            .build()
-            .expect("valid ytm best audio");
+        let mut playable: Box<dyn rodio::Source<Item = f32> + Send> =
+            match Decoder::builder().with_data(stream).build() {
+                Ok(d) => Box::new(d),
+                Err(rodio::decoder::DecoderError::UnrecognizedFormat) => {
+                    let stream = HttpStream::open(&source, None).unwrap();
+                    let len = stream.total_len();
+                    Box::new(crate::opus_webm::WebmOpusSource::open(stream, len)
+                        .expect("valid WebM/Opus audio"))
+                }
+                Err(e) => panic!("decode failed: {e}"),
+            };
+        let samples: Vec<f32> = playable.by_ref().take(48000 * 2).collect();
+        let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        eprintln!("decoded {} samples, peak={peak}", samples.len());
+        assert!(samples.len() >= 4800, "should decode samples");
+        assert!(peak > 0.001, "decoded audio should be non-silent");
     }
 
     #[test]

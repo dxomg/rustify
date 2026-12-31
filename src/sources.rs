@@ -560,10 +560,10 @@ pub async fn ytdlp_binary(cfg: &Config) -> Result<PathBuf, SourceError> {
     Ok(path)
 }
 
-/// Container extensions Symphonia (via rodio) can actually demux/decode.
-/// WebM/Opus is deliberately excluded: Symphonia has no Matroska/WebM reader.
+/// Container extensions rustify can decode. WebM is handled via our
+/// Symphonia MKV + pure-Rust Opus decoder (`opus_webm`).
 const DECODABLE_EXTS: &[&str] = &[
-    "m4a", "mp4", "m4b", "mp3", "ogg", "opus", "flac", "wav", "aac", "aiff", "aif",
+    "m4a", "mp4", "m4b", "mp3", "ogg", "opus", "flac", "wav", "aac", "aiff", "aif", "webm",
 ];
 const SAFE_YTDLP_FORMAT: &str = "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[ext=m4a]";
 
@@ -600,8 +600,8 @@ async fn ytm(track: &TrackInfo, cfg: &Config) -> Result<AudioSource, SourceError
         .clone()
         .unwrap_or_else(|| cfg.audio_quality.ytdlp_format().to_string());
     let mut info = run_ytdlp(&binary, &query, &format).await?;
-    // If a custom format or YouTube's format ordering yielded an undecodable
-    // container (typically WebM/Opus), retry with an MP4/AAC-only selector.
+    // If a custom format yielded an unusable container (e.g. mhtml), retry
+    // with an MP4/AAC-only selector.
     let decodable = info
         .ext
         .as_deref()

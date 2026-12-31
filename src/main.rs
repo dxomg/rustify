@@ -3,6 +3,7 @@ mod config;
 mod http_stream;
 mod icons;
 mod lyrics;
+mod opus_webm;
 mod player;
 mod settings_ui;
 mod sources;
