@@ -87,7 +87,7 @@ impl TextField {
             Self::YtdlpFormat => "yt-dlp -f format",
             Self::DzmediaUrl => "dzmedia URL (blank = off)",
             Self::CacheLimit => "song cache limit (MB or GB, 0 = off)",
-            Self::DiscordClientId => "Discord application client ID (blank = off)",
+            Self::DiscordClientId => "Discord client ID (blank = built-in)",
         }
     }
 
@@ -250,7 +250,7 @@ fn row(cfg: &Config, tab: SettingsTab, idx: usize) -> Option<(String, String, Op
                 cfg.rich_presence
                     .discord_client_id
                     .clone()
-                    .unwrap_or_else(|| "(not set)".into()),
+                    .unwrap_or_else(|| "(built-in Spotify-style)".into()),
                 Some(TextField::DiscordClientId),
             ),
             _ => return None,

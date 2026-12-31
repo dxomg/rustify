@@ -6,6 +6,25 @@ use std::{
 
 use crate::config::Config;
 
+/// Public Discord RPC application named "spotify" used by open-source Spotify
+/// presence bridges. Using this ID with a `Listening` activity gives Discord's
+/// familiar "Listening to Spotify" card with zero app setup. Set
+/// `rich_presence.discord_client_id` to use your own Discord application instead.
+pub const DEFAULT_DISCORD_CLIENT_ID: &str = "1522058393898975252";
+
+fn effective_client_id(cfg: &Config) -> Option<String> {
+    if cfg.rich_presence.enabled {
+        Some(
+            cfg.rich_presence
+                .discord_client_id
+                .clone()
+                .unwrap_or_else(|| DEFAULT_DISCORD_CLIENT_ID.to_string()),
+        )
+    } else {
+        None
+    }
+}
+
 /// Snapshot of what should be shown in Discord Rich Presence.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PresenceState {
@@ -30,16 +49,17 @@ pub struct RichPresence {
 impl RichPresence {
     pub fn set_config(&mut self, cfg: &Config) {
         self.enabled = cfg.rich_presence.enabled;
-        self.client_id = cfg.rich_presence.discord_client_id.clone();
-        if !self.enabled || self.client_id.is_none() {
+        self.client_id = effective_client_id(cfg);
+        if self.client_id.is_none() {
             *self.inner.lock().unwrap() = None;
+            *self.last.lock().unwrap() = None;
         }
     }
 
     pub fn new(cfg: &Config) -> Self {
         Self {
             inner: Arc::new(Mutex::new(None)),
-            client_id: cfg.rich_presence.discord_client_id.clone(),
+            client_id: effective_client_id(cfg),
             enabled: cfg.rich_presence.enabled,
             last: Arc::new(Mutex::new(None)),
         }
@@ -115,12 +135,14 @@ impl RichPresence {
 fn build_activity(state: &PresenceState) -> serde_json::Value {
     if state.title.is_empty() {
         return serde_json::json!({
+            "type": 2,
             "details": "rustify",
             "state": "Idle",
             "instance": false
         });
     }
     let mut activity = serde_json::json!({
+        "type": 2, // Listening
         "details": state.title,
         "state": if state.playing {
             format!("{} — {}", state.artist, state.album)

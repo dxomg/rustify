@@ -290,12 +290,15 @@ defaults. Example:
   GNOME/KDE/system media controls and global media keys see it as a music app
   and control playback (pure-Rust `zbus`, no libdbus required). If no D-Bus
   session is available, it falls back gracefully.
-- **Discord Rich Presence**: shows the current track, artist/album, and
-  remaining time in Discord via the local Discord IPC socket (Windows named
-  pipe / Unix UnixStream). Discord requires an application ID: create one in
-  the [Discord Developer Portal](https://discord.com/developers/applications),
-  then set `rich_presence.discord_client_id` in `config.json` or in
-  **Settings → Integrations → Discord client ID**. Leave it blank to disable.
+- **Discord Rich Presence**: enabled by default with **no setup** — shows a
+  Spotify-style "Listening to" presence (track, artist/album, remaining time)
+  via Discord's local IPC socket (Windows named pipe / Unix socket), using a
+  public `spotify` RPC application ID like other open-source Spotify presence
+  bridges. To use your own app name/icon instead, create an application in the
+  [Discord Developer Portal](https://discord.com/developers/applications) and
+  set `rich_presence.discord_client_id` in `config.json` or **Settings →
+  Integrations → Discord client ID**. Turn off **Discord rich presence** in the
+  same tab to disable it; requires the Discord desktop client to be running.
 
 ## Caching
 
