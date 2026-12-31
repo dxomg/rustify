@@ -289,7 +289,9 @@ defaults. Example:
   view, or use **Settings → Cache → Clear metadata cache**.
 - **Songs** are cached to `<config>/cache/audio/` while they stream, so the
   first play downloads and plays at the same time and later plays are instant.
-  Seeking during playback skips caching that track (no partial files). The
+  Only streams read completely to EOF are committed (with a `.done` marker);
+  stopping early, switching tracks, or seeking discards the temporary file, and
+  any legacy partial cache files are automatically deleted and re-streamed. The
   cache is capped by `cache.max_songs_mb` (default `512` MB; set `0` to disable)
   with least-recently-used eviction. Change it in **Settings → Cache → Song
   cache limit** (e.g. `512MB`, `1.5GB`, `2GB`, or `0`).

@@ -129,16 +129,31 @@ impl AudioCache {
         self.dir.join(format!("{key}.audio"))
     }
 
+    fn marker_path(&self, key: &str) -> PathBuf {
+        self.dir.join(format!("{key}.done"))
+    }
+
     fn temp_path(&self, key: &str) -> PathBuf {
         self.dir.join(format!("{key}.part"))
     }
 
+    /// Only return a cache entry that was completely downloaded (`.done` marker).
+    /// Legacy or interrupted `.audio` files without the marker are removed so
+    /// they are re-streamed instead of playing as truncated songs.
     pub fn get(&self, key: &str) -> Option<PathBuf> {
         if self.max_bytes() == 0 {
             return None;
         }
         let path = self.path(key);
-        path.exists().then_some(path)
+        if !path.exists() {
+            return None;
+        }
+        if !self.marker_path(key).exists() {
+            log::warn!("discarding incomplete cached song {}", path.display());
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        Some(path)
     }
 
     pub fn begin_write(&self, key: &str) -> io::Result<(PathBuf, fs::File)> {
@@ -155,7 +170,10 @@ impl AudioCache {
             return Ok(());
         }
         let final_path = self.path(key);
-        fs::rename(tmp, final_path)?;
+        fs::rename(tmp, &final_path)?;
+        // Marker is written only after a complete stream; `get()` treats any
+        // `.audio` without a marker as partial and re-streams it.
+        let _ = fs::write(self.marker_path(key), b"done");
         self.enforce_limit();
         Ok(())
     }
@@ -195,6 +213,7 @@ impl AudioCache {
     pub fn enforce_limit(&self) {
         let limit = self.max_bytes();
         if limit == 0 {
+            self.clear();
             return;
         }
         let mut files: Vec<(u64, u128, PathBuf)> = fs::read_dir(&self.dir)
@@ -221,6 +240,9 @@ impl AudioCache {
                 break;
             }
             if fs::remove_file(&path).is_ok() {
+                if let Some(stem) = path.file_stem() {
+                    let _ = fs::remove_file(self.dir.join(format!("{}.done", stem.to_string_lossy())));
+                }
                 total = total.saturating_sub(len);
             }
         }
@@ -240,12 +262,14 @@ pub struct CacheTicket {
     key: String,
     tmp: PathBuf,
     ok: Arc<AtomicBool>,
+    complete: Arc<AtomicBool>,
 }
 
 impl CacheTicket {
+    /// Commit only when the entire stream was read sequentially to EOF.
     pub fn commit(self, cache: &AudioCache) {
-        let Self { key, tmp, ok } = self;
-        if ok.load(Ordering::SeqCst) {
+        let Self { key, tmp, ok, complete } = self;
+        if ok.load(Ordering::SeqCst) && complete.load(Ordering::SeqCst) {
             if let Err(e) = cache.commit(&key, &tmp) {
                 log::warn!("song cache commit failed: {e}");
                 cache.abort(&tmp);
@@ -261,23 +285,26 @@ impl CacheTicket {
 }
 
 /// A `Read + Seek` wrapper that mirrors bytes read from an HTTP stream into a
-/// temporary cache file while playback proceeds. Seeking disables caching for
-/// that playback so partial/sparse files are never committed.
+/// temporary cache file while playback proceeds. Seeking, write errors, or
+/// stopping before EOF discards the temp file.
 pub struct CachedReader<R: Read + Seek> {
     inner: R,
     writer: Option<fs::File>,
     pos: u64,
     ok: Arc<AtomicBool>,
+    complete: Arc<AtomicBool>,
 }
 
 impl<R: Read + Seek> CachedReader<R> {
     pub fn new(inner: R, cache: &AudioCache, key: String) -> io::Result<(Self, CacheTicket)> {
         let (tmp, writer) = cache.begin_write(&key)?;
         let ok = Arc::new(AtomicBool::new(true));
+        let complete = Arc::new(AtomicBool::new(false));
         let ticket = CacheTicket {
             key,
             tmp,
             ok: ok.clone(),
+            complete: complete.clone(),
         };
         Ok((
             Self {
@@ -285,6 +312,7 @@ impl<R: Read + Seek> CachedReader<R> {
                 writer: Some(writer),
                 pos: 0,
                 ok,
+                complete,
             },
             ticket,
         ))
@@ -295,6 +323,9 @@ impl<R: Read + Seek> Read for CachedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let start = self.pos;
         let n = self.inner.read(buf)?;
+        if n == 0 {
+            self.complete.store(true, Ordering::SeqCst);
+        }
         if n > 0 {
             if let Some(writer) = &mut self.writer {
                 // The writer follows sequential reads; any deviation aborts caching.
@@ -429,6 +460,35 @@ mod tests {
         ticket.commit(&cache);
         let saved = fs::read(dir.join("k.audio")).unwrap();
         assert_eq!(saved, data);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn partial_reads_are_not_committed() {
+        let dir = std::env::temp_dir().join(format!("rustify-cache-partial-{}", now_secs()));
+        let cache = AudioCache::new(dir.clone(), 10);
+        let (mut reader, ticket) = CachedReader::new(
+            std::io::Cursor::new(b"full song data".to_vec()),
+            &cache,
+            "partial".into(),
+        )
+        .unwrap();
+        let mut head = [0u8; 4];
+        reader.read_exact(&mut head).unwrap();
+        drop(reader);
+        ticket.commit(&cache);
+        assert!(cache.get("partial").is_none());
+        assert!(!dir.join("partial.audio").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_partial_files_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("rustify-cache-legacy-{}", now_secs()));
+        let cache = AudioCache::new(dir.clone(), 10);
+        fs::write(dir.join("old.audio"), b"truncated").unwrap();
+        assert!(cache.get("old").is_none());
+        assert!(!dir.join("old.audio").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
