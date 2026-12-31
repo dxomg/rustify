@@ -143,7 +143,8 @@ mod linux {
             changed.insert("Metadata", Value::from(metadata));
             if let Err(e) = conn
                 .emit_signal(
-                    Some("/org/mpris/MediaPlayer2"),
+                    None::<zbus::names::BusName<'_>>,
+                    "/org/mpris/MediaPlayer2",
                     "org.freedesktop.DBus.Properties",
                     "PropertiesChanged",
                     &(
@@ -221,11 +222,7 @@ mod linux {
         fn seek(&self, offset: i64) {
             let _ = self.tx.send(MediaCommand::Seek(offset));
         }
-        fn set_position(
-            &self,
-            #[zbus(hide)] _track_id: zbus::zvariant::ObjectPath<'_>,
-            position: i64,
-        ) {
+        fn set_position(&self, _track_id: zbus::zvariant::ObjectPath<'_>, position: i64) {
             let _ = self.tx.send(MediaCommand::SetPosition(position));
         }
 
