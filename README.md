@@ -124,8 +124,7 @@ Every key above (except the built-in `j`/`k` aliases) can be rebound in the
 
 | Action | Effect |
 | --- | --- |
-| Click a row or Home card | Select the item (nav rail, center list, or quick-access grid) |
-| Double-click a row or card | Play the track / open the playlist |
+| Click a row or Home card | Play the track / open the playlist (like Spotify) |
 | Scroll wheel | Move selection in the hovered pane |
 | Click the search box | Focus search input and type |
 | Click the transport buttons | Restart / pause-resume / next track |

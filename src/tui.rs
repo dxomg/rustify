@@ -1,6 +1,6 @@
 use std::{
     io,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use crossterm::{
@@ -176,7 +176,6 @@ struct App {
     settings: SettingsState,
     lyrics: Option<Lyrics>,
     rects: LayoutRects,
-    last_click: Option<(Instant, u16, u16)>,
 }
 
 struct Restore;
@@ -253,7 +252,6 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         settings: SettingsState::default(),
         lyrics: None,
         rects: LayoutRects::default(),
-        last_click: None,
     };
     app.load_playlists(tx.clone());
     let warm_cfg = app.cfg.clone();
@@ -484,18 +482,6 @@ impl App {
         }
     }
 
-    fn is_double_click(&mut self, col: u16, row: u16) -> bool {
-        let now = Instant::now();
-        if let Some((t, c, r)) = self.last_click {
-            if now.duration_since(t) < Duration::from_millis(450) && c == col && r == row {
-                self.last_click = None;
-                return true;
-            }
-        }
-        self.last_click = Some((now, col, row));
-        false
-    }
-
     fn handle_mouse(&mut self, me: MouseEvent, tx: mpsc::UnboundedSender<Msg>) {
         if self.show_help {
             if me.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -593,9 +579,7 @@ impl App {
                         self.playlists.len(),
                     ) {
                         self.nav_state.select(Some(idx));
-                        if self.is_double_click(col, row) {
-                            self.open_playlist_index(tx, idx);
-                        }
+                        self.open_playlist_index(tx, idx);
                     }
                     return;
                 }
@@ -610,9 +594,7 @@ impl App {
                         4,
                     ) {
                         self.list_state.select(Some(idx));
-                        if self.is_double_click(col, row) {
-                            self.activate(tx);
-                        }
+                        self.activate(tx);
                     }
                     return;
                 }
@@ -625,9 +607,7 @@ impl App {
                             self.queue.len(),
                         ) {
                             self.queue_state.select(Some(idx));
-                            if self.is_double_click(col, row) {
-                                self.activate(tx);
-                            }
+                            self.activate(tx);
                         }
                     } else {
                         self.pane = Pane::List;
@@ -639,9 +619,7 @@ impl App {
                             list_index_at(r.main_rows, self.list_state.offset(), row, len)
                         {
                             self.list_state.select(Some(idx));
-                            if self.is_double_click(col, row) {
-                                self.activate(tx);
-                            }
+                            self.activate(tx);
                         }
                     }
                 }
@@ -1390,7 +1368,7 @@ fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
                 Style::default().fg(colors.fg).add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
-                "  Double-click a card or row to play  ·  Enter to open  ·  a to queue",
+                "  Click a card or row to play  ·  Enter to open  ·  a to queue",
                 Style::default().fg(colors.muted),
             )),
             Line::from(Span::styled(
@@ -1409,7 +1387,20 @@ fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_playlists_view(f: &mut Frame, app: &mut App, area: Rect) {
     let colors = app.colors.clone();
     let ic = *icons::icons();
-    app.rects.main_rows = area;
+    let rows = Rect {
+        x: area.x,
+        y: area.y.saturating_add(1),
+        width: area.width,
+        height: area.height.saturating_sub(1),
+    };
+    app.rects.main_rows = rows;
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!(" Playlists ({}) ", app.playlists.len()),
+            Style::default().fg(colors.accent).add_modifier(Modifier::BOLD),
+        ))),
+        Rect { x: area.x, y: area.y, width: area.width, height: 1 },
+    );
     let items: Vec<ListItem> = app
         .playlists
         .iter()
@@ -1426,20 +1417,14 @@ fn draw_playlists_view(f: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
     let list = List::new(items)
-        .block(Block::default().title(" Playlists ").borders(Borders::NONE))
         .highlight_style(Style::default().bg(colors.bar_bg).add_modifier(Modifier::BOLD))
         .highlight_symbol(format!("{} ", ic.selected));
-    f.render_stateful_widget(list, area, &mut app.list_state);
+    f.render_stateful_widget(list, rows, &mut app.list_state);
 }
 
 fn draw_tracks_view(f: &mut Frame, app: &mut App, area: Rect) {
     let colors = app.colors.clone();
     let ic = *icons::icons();
-    let title = if app.view == View::Search {
-        format!(" Search results ({}) ", app.tracks.len())
-    } else {
-        format!(" {} ({}) ", app.playlist_name, app.tracks.len())
-    };
     let header = Line::from(vec![
         Span::styled("  #  ", Style::default().fg(colors.dim)),
         Span::styled("TITLE", Style::default().fg(colors.dim)),
@@ -1475,7 +1460,6 @@ fn draw_tracks_view(f: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
     let list = List::new(items)
-        .block(Block::default().title(title).borders(Borders::NONE))
         .highlight_style(Style::default().bg(colors.bar_bg).add_modifier(Modifier::BOLD))
         .highlight_symbol(format!("{} ", ic.selected));
     f.render_stateful_widget(list, inner, &mut app.list_state);
@@ -1484,7 +1468,20 @@ fn draw_tracks_view(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_queue_view(f: &mut Frame, app: &mut App, area: Rect) {
     let colors = app.colors.clone();
     let ic = *icons::icons();
-    app.rects.main_rows = area;
+    let rows = Rect {
+        x: area.x,
+        y: area.y.saturating_add(1),
+        width: area.width,
+        height: area.height.saturating_sub(1),
+    };
+    app.rects.main_rows = rows;
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!(" Queue ({}) ", app.queue.len()),
+            Style::default().fg(colors.accent).add_modifier(Modifier::BOLD),
+        ))),
+        Rect { x: area.x, y: area.y, width: area.width, height: 1 },
+    );
     let items: Vec<ListItem> = app
         .queue
         .iter()
@@ -1504,10 +1501,9 @@ fn draw_queue_view(f: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
     let list = List::new(items)
-        .block(Block::default().title(" Queue ").borders(Borders::NONE))
         .highlight_style(Style::default().bg(colors.bar_bg).add_modifier(Modifier::BOLD))
         .highlight_symbol(format!("{} ", ic.selected));
-    f.render_stateful_widget(list, area, &mut app.queue_state);
+    f.render_stateful_widget(list, rows, &mut app.queue_state);
 }
 
 /// Right sidebar: stylized "cover art", track details, and live lyrics preview.
@@ -1985,8 +1981,7 @@ fn draw_help(f: &mut Frame, app: &App) {
         Line::from(format!("{:<14} quit", key_quit)),
         Line::from(""),
         Line::from(Span::styled(" Mouse ", Style::default().fg(colors.accent))),
-        Line::from("click row       select item"),
-        Line::from("double-click    play track / open playlist"),
+        Line::from("click row       play track / open playlist"),
         Line::from("scroll wheel    move selection"),
         Line::from("click search    type a query"),
         Line::from("click transport prev / play / next"),
@@ -2099,6 +2094,19 @@ mod tests {
         assert!(!lr.contains(r, 6, 7));
         assert!(!lr.contains(r, 5, 8));
         assert!(!lr.contains(r, 1, 3));
+    }
+
+    #[test]
+    fn titled_borderless_block_consumes_a_row() {
+        // This is why list views render titles as separate lines and keep
+        // `main_rows` aligned with the list's actual first item.
+        let area = rect(0, 0, 20, 5);
+        let inner = Block::default()
+            .title(" Queue ")
+            .borders(Borders::NONE)
+            .inner(area);
+        assert_eq!(inner.y, area.y + 1);
+        assert_eq!(inner.height, area.height - 1);
     }
 
     #[test]
