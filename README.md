@@ -67,19 +67,19 @@ sidebar, and a full-width bottom player bar.
 
 ```
 ┌────────────┬──────────────────────────────────────────┬────────────────┐
-│ rustify ♪  │ ⌕ What do you want to play?       (/)     │ ┌ Now Playing ┐ │
+│ rustify *  │ > What do you want to play?       (/)     │ ┌ Now Playing ┐ │
 │ h   Home   ├──────────────────────────────────────────┤ │  block text  │ │
 │ /   Search │ All  Music  Playlists  Queue             │ │  cover art   │ │
 │ 2   Playli │ Good evening — Quick access              │ │ Track Name   │ │
 │ 3   Queue  │ ┌──────────┐ ┌──────────┐ ┌──────────┐   │ │ Artist       │ │
-├────────────┤ │♥ Liked   │ │♫ Radio   │ │♫ Mix     │   │ └──────────────┘ │
+├────────────┤ │<3 Liked  │ │* Radio   │ │* Mix     │   │ └──────────────┘ │
 │ Library    │ └──────────┘ └──────────┘ └──────────┘   │ ┌ Lyrics prev ┐ │
-│ ▸ ♥ Liked  │ ┌──────────┐ ┌──────────┐ ┌──────────┐   │ │ Active line  │ │
-│   ♫ Radio  │ │♫ Playlist│ │♫ Mix     │ │♫ Hits    │   │ │ Next line    │ │
-│   ♫ Mix    │ └──────────┘ └──────────┘ └──────────┘   │ └──────────────┘ │
+│ > <3 Liked │ ┌──────────┐ ┌──────────┐ ┌──────────┐   │ │ Active line  │ │
+│   * Radio  │ │* Playlist│ │* Mix     │ │* Hits    │   │ │ Next line    │ │
+│   * Mix    │ └──────────┘ └──────────┘ └──────────┘   │ └──────────────┘ │
 └────────────┴──────────────────────────────────────────┴────────────────┘
 ┌───────────────────────────────────────────────────────────────────────┐
-│ ▶ Track — Artist                 [ ⏮ ]  [ ⏸ ]  [ ⏭ ]  auto/high  vol  │
+│ > Track — Artist                 [ |< ]  [ || ]  [ >| ]  auto/high vol │
 │ ███████████████████░░░░░░░░░░░░░░░░░   01:35 / 03:12                  │
 └───────────────────────────────────────────────────────────────────────┘
   Status message   |   S settings   l lyrics   ? help

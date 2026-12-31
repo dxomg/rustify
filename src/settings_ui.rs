@@ -363,7 +363,7 @@ pub fn draw(f: &mut Frame, cfg: &Config, state: &SettingsState, colors: &ThemeCo
             continue;
         };
         let selected = idx == state.selected;
-        let prefix = if selected { "▸ " } else { "  " };
+        let prefix = if selected { "> " } else { "  " };
         let value_style = if selected {
             Style::default().fg(colors.highlight).add_modifier(Modifier::BOLD)
         } else {
