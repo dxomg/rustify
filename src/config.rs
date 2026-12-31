@@ -334,6 +334,18 @@ pub struct KeyBindings {
     pub view_search: String,
     pub view_playlists: String,
     pub view_queue: String,
+    pub view_artists: String,
+    pub view_albums: String,
+    pub song_radio: String,
+    pub open_artist: String,
+    pub open_album: String,
+    pub toggle_like: String,
+    pub create_playlist: String,
+    pub rename_playlist: String,
+    pub delete_playlist: String,
+    pub add_to_playlist: String,
+    pub remove_from_playlist: String,
+    pub context_menu: String,
     pub lyrics_offset_earlier: String,
     pub lyrics_offset_later: String,
     pub lyrics_offset_reset: String,
@@ -363,6 +375,18 @@ impl Default for KeyBindings {
             view_search: "1".into(),
             view_playlists: "2".into(),
             view_queue: "3".into(),
+            view_artists: "4".into(),
+            view_albums: "5".into(),
+            song_radio: "R".into(),
+            open_artist: "A".into(),
+            open_album: "E".into(),
+            toggle_like: "L".into(),
+            create_playlist: "C".into(),
+            rename_playlist: "M".into(),
+            delete_playlist: "D".into(),
+            add_to_playlist: "I".into(),
+            remove_from_playlist: "X".into(),
+            context_menu: "m".into(),
             lyrics_offset_earlier: ",".into(),
             lyrics_offset_later: ".".into(),
             lyrics_offset_reset: "0".into(),
@@ -393,6 +417,18 @@ pub enum Action {
     ViewSearch,
     ViewPlaylists,
     ViewQueue,
+    ViewArtists,
+    ViewAlbums,
+    SongRadio,
+    OpenArtist,
+    OpenAlbum,
+    ToggleLike,
+    CreatePlaylist,
+    RenamePlaylist,
+    DeletePlaylist,
+    AddToPlaylist,
+    RemoveFromPlaylist,
+    ContextMenu,
     LyricsEarlier,
     LyricsLater,
     LyricsReset,
@@ -421,6 +457,18 @@ impl Action {
         Action::ViewSearch,
         Action::ViewPlaylists,
         Action::ViewQueue,
+        Action::ViewArtists,
+        Action::ViewAlbums,
+        Action::SongRadio,
+        Action::OpenArtist,
+        Action::OpenAlbum,
+        Action::ToggleLike,
+        Action::CreatePlaylist,
+        Action::RenamePlaylist,
+        Action::DeletePlaylist,
+        Action::AddToPlaylist,
+        Action::RemoveFromPlaylist,
+        Action::ContextMenu,
         Action::LyricsEarlier,
         Action::LyricsLater,
         Action::LyricsReset,
@@ -449,6 +497,18 @@ impl Action {
             Self::ViewSearch => "search results",
             Self::ViewPlaylists => "playlists",
             Self::ViewQueue => "queue",
+            Self::ViewArtists => "followed artists",
+            Self::ViewAlbums => "saved albums",
+            Self::SongRadio => "song radio for selected track",
+            Self::OpenArtist => "artist of selected track",
+            Self::OpenAlbum => "album of selected track",
+            Self::ToggleLike => "like / unlike selected track",
+            Self::CreatePlaylist => "create playlist",
+            Self::RenamePlaylist => "rename selected playlist",
+            Self::DeletePlaylist => "delete selected playlist",
+            Self::AddToPlaylist => "add selected track to playlist",
+            Self::RemoveFromPlaylist => "remove track from playlist / Liked Songs",
+            Self::ContextMenu => "context menu for selected item",
             Self::LyricsEarlier => "lyrics -100ms",
             Self::LyricsLater => "lyrics +100ms",
             Self::LyricsReset => "lyrics offset reset",
@@ -481,6 +541,18 @@ impl KeyBindings {
             Action::ViewSearch => &self.view_search,
             Action::ViewPlaylists => &self.view_playlists,
             Action::ViewQueue => &self.view_queue,
+            Action::ViewArtists => &self.view_artists,
+            Action::ViewAlbums => &self.view_albums,
+            Action::SongRadio => &self.song_radio,
+            Action::OpenArtist => &self.open_artist,
+            Action::OpenAlbum => &self.open_album,
+            Action::ToggleLike => &self.toggle_like,
+            Action::CreatePlaylist => &self.create_playlist,
+            Action::RenamePlaylist => &self.rename_playlist,
+            Action::DeletePlaylist => &self.delete_playlist,
+            Action::AddToPlaylist => &self.add_to_playlist,
+            Action::RemoveFromPlaylist => &self.remove_from_playlist,
+            Action::ContextMenu => &self.context_menu,
             Action::LyricsEarlier => &self.lyrics_offset_earlier,
             Action::LyricsLater => &self.lyrics_offset_later,
             Action::LyricsReset => &self.lyrics_offset_reset,
@@ -510,6 +582,18 @@ impl KeyBindings {
             Action::ViewSearch => self.view_search = value,
             Action::ViewPlaylists => self.view_playlists = value,
             Action::ViewQueue => self.view_queue = value,
+            Action::ViewArtists => self.view_artists = value,
+            Action::ViewAlbums => self.view_albums = value,
+            Action::SongRadio => self.song_radio = value,
+            Action::OpenArtist => self.open_artist = value,
+            Action::OpenAlbum => self.open_album = value,
+            Action::ToggleLike => self.toggle_like = value,
+            Action::CreatePlaylist => self.create_playlist = value,
+            Action::RenamePlaylist => self.rename_playlist = value,
+            Action::DeletePlaylist => self.delete_playlist = value,
+            Action::AddToPlaylist => self.add_to_playlist = value,
+            Action::RemoveFromPlaylist => self.remove_from_playlist = value,
+            Action::ContextMenu => self.context_menu = value,
             Action::LyricsEarlier => self.lyrics_offset_earlier = value,
             Action::LyricsLater => self.lyrics_offset_later = value,
             Action::LyricsReset => self.lyrics_offset_reset = value,
@@ -716,6 +800,16 @@ mod tests {
     }
 
     #[test]
+    fn all_default_keybindings_are_unique() {
+        let keys = KeyBindings::default();
+        let mut seen = std::collections::HashSet::new();
+        for action in Action::ALL {
+            let code = parse_key(keys.get(*action)).unwrap_or_else(|| panic!("bad key for {action:?}"));
+            assert!(seen.insert(code), "duplicate default key for {action:?}");
+        }
+    }
+
+    #[test]
     fn key_names_roundtrip() {
         for name in ["q", "Q", " ", "?", "/", "enter", "tab", "up"] {
             let code = parse_key(name).unwrap();
@@ -736,6 +830,10 @@ mod tests {
         assert_eq!(cfg.audio_quality, AudioQuality::Low);
         assert_eq!(cfg.theme.name, "default");
         assert_eq!(cfg.keys.settings, "S");
+        assert_eq!(cfg.keys.song_radio, "R");
+        assert_eq!(cfg.keys.toggle_like, "L");
+        assert_eq!(cfg.keys.view_artists, "4");
+        assert_eq!(cfg.keys.context_menu, "m");
         assert_eq!(cfg.lyrics.providers, vec!["deezer", "lrclib"]);
         assert_eq!(cfg.ui.layout_split, 68);
     }

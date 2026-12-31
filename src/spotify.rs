@@ -8,7 +8,7 @@ use librespot_core::{
     authentication::Credentials, cache::Cache, config::SessionConfig, session::Session,
     spotify_uri::SpotifyUri,
 };
-use librespot_metadata::{Metadata, Playlist, Track};
+use librespot_metadata::{Album, Artist, Metadata, Playlist, Track};
 use librespot_oauth::{OAuthClientBuilder, OAuthError, OAuthToken};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -22,6 +22,10 @@ const OAUTH_SCOPES: &[&str] = &[
     "playlist-read-private",
     "playlist-read-collaborative",
     "user-library-read",
+    "user-library-modify",
+    "playlist-modify-private",
+    "playlist-modify-public",
+    "user-follow-read",
 ];
 
 #[derive(Debug, Error)]
@@ -42,6 +46,12 @@ pub enum SpotifyError {
     Json(#[from] serde_json::Error),
     #[error("invalid Spotify URI or query: {0}")]
     InvalidUri(String),
+    #[error("Spotify write permissions missing — run `rustify login` again to grant playlist/library access")]
+    InsufficientScope,
+    #[error("Spotify API error ({0}): {1}")]
+    Api(u16, String),
+    #[error("Spotify request failed: {0}")]
+    Http(#[from] reqwest::Error),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,7 +120,11 @@ pub struct TrackInfo {
     pub uri: String,
     pub name: String,
     pub artists: Vec<String>,
+    #[serde(default)]
+    pub artist_uris: Vec<String>,
     pub album: String,
+    #[serde(default)]
+    pub album_uri: Option<String>,
     pub duration_ms: i32,
     pub isrc: Option<String>,
     pub cover_url: Option<String>,
@@ -141,9 +155,26 @@ impl TrackInfo {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ArtistView {
+    pub name: String,
+    pub top_tracks: Vec<TrackInfo>,
+    /// (name, uri) pairs for albums and singles.
+    pub albums: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AlbumView {
+    pub name: String,
+    pub artist: String,
+    pub year: String,
+    pub tracks: Vec<TrackInfo>,
+}
+
 #[derive(Clone)]
 pub struct Spotify {
     session: Session,
+    api_client: reqwest::Client,
 }
 
 fn make_cache() -> Result<Cache, SpotifyError> {
@@ -222,7 +253,10 @@ impl Spotify {
         };
         let session = Session::new(make_session_config(cfg), Some(cache));
         session.connect(credentials, true).await?;
-        Ok(Self { session })
+        Ok(Self {
+            session,
+            api_client: reqwest::Client::new(),
+        })
     }
 
     pub fn username(&self) -> String {
@@ -386,11 +420,388 @@ impl Spotify {
             uri: parsed.to_uri()?,
             name: track.name,
             artists: track.artists.iter().map(|a| a.name.clone()).collect(),
+            artist_uris: track.artists.iter().filter_map(|a| a.id.to_uri().ok()).collect(),
             album: track.album.name,
+            album_uri: track.album.id.to_uri().ok(),
             duration_ms: track.duration,
             isrc,
             cover_url,
         })
+    }
+
+    /// Resolve a `context-resolve` URI (search, collection, radio) into full
+    /// track metadata.
+    async fn context_tracks(&self, uri: &str) -> Result<Vec<TrackInfo>, SpotifyError> {
+        let context = self.session.spclient().get_context(uri).await?;
+        let mut tracks = Vec::new();
+        for page in &context.pages {
+            for ct in &page.tracks {
+                if ct.uri().starts_with("spotify:track:") {
+                    match self.track_info(ct.uri()).await {
+                        Ok(info) => tracks.push(info),
+                        Err(e) => log::warn!("skipping {}: {e}", ct.uri()),
+                    }
+                }
+            }
+        }
+        Ok(tracks)
+    }
+
+    /// Spotify's song radio for a track (recommendations seeded by that track).
+    pub async fn track_radio(&self, track: &TrackInfo) -> Result<Vec<TrackInfo>, SpotifyError> {
+        let id = track.uri.rsplit(':').next().unwrap_or("");
+        self.context_tracks(&format!("spotify:radio:track:{id}")).await
+    }
+
+    /// Artist overview: top tracks plus album/single titles.
+    pub async fn artist_view(&self, uri: &str) -> Result<ArtistView, SpotifyError> {
+        let parsed = SpotifyUri::from_uri(uri).map_err(|_| SpotifyError::InvalidUri(uri.into()))?;
+        let SpotifyUri::Artist { .. } = &parsed else {
+            return Err(SpotifyError::InvalidUri(format!("expected artist URI, got {uri}")));
+        };
+        let artist = Artist::get(&self.session, &parsed).await?;
+        let top_uris = artist
+            .top_tracks
+            .0
+            .first()
+            .map(|t| t.tracks.0.clone())
+            .unwrap_or_default();
+        let mut top_tracks = Vec::new();
+        for u in top_uris.iter().take(20) {
+            if let Ok(uri) = u.to_uri() {
+                if let Ok(info) = self.track_info(&uri).await {
+                    top_tracks.push(info);
+                }
+            }
+        }
+        let mut albums = Vec::new();
+        for group in artist
+            .albums
+            .current_releases()
+            .chain(artist.singles.current_releases())
+            .take(30)
+        {
+            let Ok(uri) = group.to_uri() else { continue };
+            let name = match Album::get(&self.session, group).await {
+                Ok(a) => a.name,
+                Err(_) => uri.clone(),
+            };
+            albums.push((name, uri));
+        }
+        Ok(ArtistView {
+            name: artist.name,
+            top_tracks,
+            albums,
+        })
+    }
+
+    /// Album overview with full track metadata.
+    pub async fn album_view(&self, uri: &str) -> Result<AlbumView, SpotifyError> {
+        let parsed = SpotifyUri::from_uri(uri).map_err(|_| SpotifyError::InvalidUri(uri.into()))?;
+        let SpotifyUri::Album { .. } = &parsed else {
+            return Err(SpotifyError::InvalidUri(format!("expected album URI, got {uri}")));
+        };
+        let album = Album::get(&self.session, &parsed).await?;
+        let mut tracks = Vec::new();
+        for u in album.tracks() {
+            if let Ok(uri) = u.to_uri() {
+                match self.track_info(&uri).await {
+                    Ok(info) => tracks.push(info),
+                    Err(e) => log::warn!("skipping {}: {e}", uri),
+                }
+            }
+        }
+        let year = if album.date.year() > 0 {
+            album.date.year().to_string()
+        } else {
+            String::new()
+        };
+        let artist = album
+            .artists
+            .0
+            .first()
+            .map(|a| a.name.clone())
+            .unwrap_or_default();
+        Ok(AlbumView {
+            name: album.name,
+            artist,
+            year,
+            tracks,
+        })
+    }
+
+    /// Call the Spotify Web API v1 with the stored OAuth access token.
+    async fn api(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, SpotifyError> {
+        let mut auth = load_auth()?.ok_or(SpotifyError::NotLoggedIn)?;
+        if auth.needs_refresh() && !auth.refresh_token.is_empty() {
+            auth = Auth::from_oauth(
+                &refresh_token(
+                    crate::config::DEFAULT_CLIENT_ID,
+                    &format!("http://127.0.0.1:{}/login", crate::config::DEFAULT_OAUTH_PORT),
+                    &auth.refresh_token,
+                )
+                .await?,
+            );
+            save_auth(&auth)?;
+        }
+        let mut req = self
+            .api_client
+            .request(method, format!("https://api.spotify.com/v1{path}"))
+            .bearer_auth(&auth.access_token);
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        for attempt in 0..3 {
+            let res = req.try_clone().unwrap().send().await?;
+            let status = res.status();
+            let retry_after = res
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(1)
+                .clamp(1, 10);
+            let text = res.text().await?;
+            if status.as_u16() == 429 && attempt < 2 {
+                log::warn!("Spotify Web API 429; retrying after {retry_after}s");
+                tokio::time::sleep(Duration::from_secs(retry_after)).await;
+                continue;
+            }
+            if !status.is_success() {
+                let lower = text.to_ascii_lowercase();
+                if status.as_u16() == 403
+                    && (lower.contains("scope") || lower.contains("permission"))
+                {
+                    return Err(SpotifyError::InsufficientScope);
+                }
+                return Err(SpotifyError::Api(status.as_u16(), text));
+            }
+            return if text.trim().is_empty() {
+                Ok(serde_json::json!({}))
+            } else {
+                Ok(serde_json::from_str(&text)?)
+            };
+        }
+        Err(SpotifyError::Api(429, "rate limit persisted after retries".into()))
+    }
+
+    fn track_id(uri: &str) -> &str {
+        uri.rsplit(':').next().unwrap_or(uri)
+    }
+
+    fn playlist_id(uri: &str) -> Result<&str, SpotifyError> {
+        uri.strip_prefix("spotify:playlist:")
+            .ok_or_else(|| SpotifyError::InvalidUri(format!("not a playlist URI: {uri}")))
+    }
+
+    /// Batch lookup of Liked Songs status for a list of track URIs.
+    pub async fn liked_status(
+        &self,
+        track_uris: &[String],
+    ) -> Result<(Vec<String>, Vec<bool>), SpotifyError> {
+        let uris = track_uris.iter().take(50).cloned().collect::<Vec<_>>();
+        if uris.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let ids = uris
+            .iter()
+            .map(|u| Self::track_id(u))
+            .collect::<Vec<_>>()
+            .join(",");
+        let v = self
+            .api(
+                reqwest::Method::GET,
+                &format!("/me/tracks/contains?ids={ids}"),
+                None,
+            )
+            .await?;
+        let flags = v
+            .as_array()
+            .map(|a| a.iter().map(|b| b.as_bool().unwrap_or(false)).collect())
+            .unwrap_or_default();
+        Ok((uris, flags))
+    }
+
+    /// Like or unlike one or more tracks.
+    pub async fn set_liked(&self, track_uris: &[String], liked: bool) -> Result<(), SpotifyError> {
+        if track_uris.is_empty() {
+            return Ok(());
+        }
+        let ids = track_uris
+            .iter()
+            .map(|u| Self::track_id(u))
+            .collect::<Vec<_>>()
+            .join(",");
+        let method = if liked {
+            reqwest::Method::PUT
+        } else {
+            reqwest::Method::DELETE
+        };
+        self.api(method, &format!("/me/tracks?ids={ids}"), None).await?;
+        Ok(())
+    }
+
+    /// Create a new playlist for the current user; returns (name, uri).
+    pub async fn create_playlist(
+        &self,
+        name: &str,
+        public: bool,
+    ) -> Result<(String, String), SpotifyError> {
+        let v = self
+            .api(
+                reqwest::Method::POST,
+                &format!("/users/{}/playlists", self.session.username()),
+                Some(serde_json::json!({ "name": name, "public": public })),
+            )
+            .await?;
+        let id = v
+            .get("id")
+            .and_then(|s| s.as_str())
+            .ok_or_else(|| SpotifyError::Api(200, "create playlist returned no id".into()))?;
+        Ok((name.to_string(), format!("spotify:playlist:{id}")))
+    }
+
+    pub async fn rename_playlist(&self, playlist_uri: &str, name: &str) -> Result<(), SpotifyError> {
+        let id = Self::playlist_id(playlist_uri)?;
+        self.api(
+            reqwest::Method::PUT,
+            &format!("/playlists/{id}"),
+            Some(serde_json::json!({ "name": name })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Unfollow/delete a user-owned playlist.
+    pub async fn delete_playlist(&self, playlist_uri: &str) -> Result<(), SpotifyError> {
+        let id = Self::playlist_id(playlist_uri)?;
+        self.api(
+            reqwest::Method::DELETE,
+            &format!("/playlists/{id}/followers"),
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn add_to_playlist(
+        &self,
+        playlist_uri: &str,
+        track_uris: &[String],
+    ) -> Result<(), SpotifyError> {
+        let id = Self::playlist_id(playlist_uri)?;
+        self.api(
+            reqwest::Method::POST,
+            &format!("/playlists/{id}/tracks"),
+            Some(serde_json::json!({ "uris": track_uris })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_from_playlist(
+        &self,
+        playlist_uri: &str,
+        track_uris: &[String],
+    ) -> Result<(), SpotifyError> {
+        let id = Self::playlist_id(playlist_uri)?;
+        let tracks: Vec<_> = track_uris
+            .iter()
+            .map(|uri| serde_json::json!({ "uri": uri }))
+            .collect();
+        self.api(
+            reqwest::Method::DELETE,
+            &format!("/playlists/{id}/tracks"),
+            Some(serde_json::json!({ "tracks": tracks })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Followed artists as (name, uri) pairs.
+    pub async fn followed_artists(&self) -> Result<Vec<(String, String)>, SpotifyError> {
+        let v = self
+            .api(reqwest::Method::GET, "/me/followed?type=artist&limit=50", None)
+            .await?;
+        Ok(v.pointer("/artists/items")
+            .and_then(|items| items.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|it| {
+                        Some((
+                            it.get("name")?.as_str()?.to_string(),
+                            it.get("uri")?.as_str()?.to_string(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// Saved albums as (name, uri) pairs (with artist name appended).
+    pub async fn saved_albums(&self) -> Result<Vec<(String, String)>, SpotifyError> {
+        let v = self
+            .api(reqwest::Method::GET, "/me/albums?limit=50", None)
+            .await?;
+        Ok(v.get("items")
+            .and_then(|items| items.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|it| {
+                        let album = it.get("album")?;
+                        let name = album.get("name")?.as_str()?;
+                        let uri = album.get("uri")?.as_str()?;
+                        let artist = album
+                            .pointer("/artists/0/name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        Some((format!("{name} — {artist}"), uri.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires Spotify login"]
+    fn probe_radio_artist_album() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let cfg = Config::default();
+            let sp = Spotify::connect(&cfg).await.unwrap();
+            let tracks = sp.search("Daft Punk Around the World").await.unwrap();
+            assert!(!tracks.is_empty(), "search returned no tracks");
+            let t = &tracks[0];
+            eprintln!("track: {} {} album_uri={:?} artist_uris={:?}", t.name, t.uri, t.album_uri, t.artist_uris);
+
+            let radio = sp.track_radio(t).await;
+            eprintln!("radio: {:?}", radio.as_ref().map(|v| v.len()));
+            assert!(radio.unwrap().len() > 10);
+
+            if let Some(uri) = t.artist_uris.first() {
+                let view = sp.artist_view(uri).await.unwrap();
+                eprintln!("artist view: {} top_tracks={} albums={}", view.name, view.top_tracks.len(), view.albums.len());
+                assert!(!view.albums.is_empty());
+            }
+            if let Some(uri) = &t.album_uri {
+                let view = sp.album_view(uri).await.unwrap();
+                eprintln!("album view: {} {} tracks={}", view.name, view.year, view.tracks.len());
+                assert!(!view.tracks.is_empty());
+            }
+            eprintln!("liked status: {:?}", sp.liked_status(&[t.uri.clone()]).await);
+        });
     }
 }
 

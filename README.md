@@ -93,10 +93,23 @@ Unicode media symbols are used when the font contains them, with per-icon ASCII
 fallbacks so no tofu boxes appear.
 
 The Home view shows a quick-access grid of your playlists plus a tips card;
-press `Enter` or double-click a card to open it. **Liked Songs** is always
+click a card to open it. **Liked Songs** is always
 listed first, followed by playlists from your Spotify rootlist. The right
 sidebar shows block-letter "cover art", track info, and a live synced lyrics
 preview (click it or press `l` to expand to full-screen lyrics).
+
+### Exploring Spotify & managing your library
+
+- **Song radio** (`R`): Spotify's track-seeded radio (50 recommended tracks) via librespot's `context-resolve`.
+- **Artists & albums** (`A` / `E` on a track, `4` / `5` for followed artists and saved albums): `Artist::get` shows top tracks + album/single releases (`Tab` switches between them); `Album::get` shows full album tracklists.
+- **Liked Songs & playlists** (`L`, `C`, `M`, `D`, `I`, `X`, or `m` for the context menu): like/unlike tracks, create/rename/delete playlists, add tracks to a playlist, remove tracks from a playlist or Liked Songs.
+
+> Playlist and library **write** operations use Spotify's Web API v1 with your
+> OAuth token. Run `rustify login` once after upgrading so the new
+> `playlist-modify-private`, `playlist-modify-public`, and `user-library-modify`
+> scopes are granted (the app shows a clear message if permissions are missing).
+> If the shared default client ID hits Web API 429 rate limits, set your own
+> `spotify_client_id` in `config.json`.
 
 ## Keybindings
 
@@ -105,7 +118,8 @@ preview (click it or press `l` to expand to full-screen lyrics).
 | `/` | Focus Spotify search input (`Enter` searches, `Esc` cancels) |
 | `Enter` | Play selected track, or open selected playlist / Liked Songs |
 | `a` | Append selected track to the queue |
-| `h` / `1` / `2` / `3` | Home / Search results / Playlists / Queue |
+| `h` / `1` / `2` / `3` / `4` / `5` | Home / Search results / Playlists / Queue / Artists / Albums |
+| `Enter` (in Artist view) | `Tab` switches Top Tracks ↔ Albums; `Enter` opens an album |
 | `Tab` | Switch pane focus between list and queue |
 | `j`/`k` or `↑`/`↓` | Move selection |
 | `Space` | Pause / resume |
@@ -115,6 +129,11 @@ preview (click it or press `l` to expand to full-screen lyrics).
 | `Q` | Cycle audio quality (`low` → `medium` → `high` → `best`), saved to config |
 | `l` | Toggle synced lyrics view (`Esc` or click to close) |
 | `,` / `.` / `0` | Lyrics sync −100 ms / +100 ms / reset (in lyrics view) |
+| `R` / `A` / `E` | Song radio / Artist / Album of the selected track |
+| `L` | Like or unlike the selected track |
+| `C` / `M` / `D` | Create / rename / delete a playlist |
+| `I` / `X` | Add selected track to a playlist / remove track from current playlist or Liked Songs |
+| `m` | Context menu for the selected track or playlist |
 | `S` | Open the settings menu |
 | `?` | Toggle help overlay |
 | `q` | Quit |
