@@ -65,6 +65,18 @@ enum Commands {
 #[tokio::main]
 async fn main() {
     let _ = env_logger::try_init();
+    // `opus-decoder` can panic on unusual CELT packets in debug builds. We catch
+    // and skip those packets, so suppress their stderr panic output to avoid
+    // corrupting the TUI's alternate screen.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let file = info.location().map(|l| l.file()).unwrap_or("");
+        if file.contains("opus-decoder") {
+            log::warn!("ignored opus-decoder panic: {info}");
+            return;
+        }
+        default_hook(info);
+    }));
     if let Err(err) = run().await {
         eprintln!("error: {err}");
         std::process::exit(1);

@@ -125,16 +125,26 @@ impl WebmOpusSource {
                     if packet.track_id() != self.track_id {
                         continue;
                     }
-                    match self.decoder.decode_float(&packet.data, &mut self.scratch, false) {
-                        Ok(n) => {
+                    // opus-decoder has a few debug-mode overflow panics on unusual
+                    // CELT packets; catch them so one bad packet never kills the
+                    // PCM prefetch thread (or hangs playback).
+                    let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.decoder.decode_float(&packet.data, &mut self.scratch, false)
+                    }));
+                    match decoded {
+                        Ok(Ok(n)) => {
                             let len = n * self.channels.get() as usize;
                             self.buf.clear();
                             self.buf.extend_from_slice(&self.scratch[..len]);
                             self.pos = 0;
                             return true;
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             log::warn!("opus decode error: {err}");
+                            continue;
+                        }
+                        Err(_) => {
+                            log::warn!("opus decoder panicked on a packet; skipping");
                             continue;
                         }
                     }

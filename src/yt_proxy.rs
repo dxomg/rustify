@@ -675,6 +675,70 @@ mod live_tests {
 
     #[test]
     #[ignore = "requires network access to public YouTube proxies"]
+    fn resolves_and_decodes_real_songs_via_sources() {
+        use crate::{config::{AudioQuality, Config, Source}, sources, spotify::TrackInfo};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let client = reqwest::Client::new();
+        let cfg = Config {
+            source: Source::Ytm,
+            audio_quality: AudioQuality::Best,
+            ..Default::default()
+        };
+        let _ = crate::cache::init(&cfg);
+        let songs = [
+            ("Daft Punk", "Around the World", 430_000),
+            ("Billie Eilish", "BIRDS OF A FEATHER", 210_000),
+            ("Kali Uchis", "Pensamientos Intrusivos", 184_000),
+            ("Kali Uchis", "Muñekita (with El Alfa & JT)", 180_000),
+            ("Rauw Alejandro", "TRAVIESO", 200_000),
+        ];
+        for (artist, title, duration_ms) in songs {
+            let track = TrackInfo {
+                uri: "spotify:track:test".into(),
+                name: title.into(),
+                artists: vec![artist.into()],
+                artist_uris: Vec::new(),
+                album: String::new(),
+                album_uri: None,
+                cover_url: None,
+                isrc: None,
+                duration_ms,
+            };
+            let resolved = rt.block_on(sources::resolve(&client, &track, Source::Ytm, &cfg));
+            let src = match resolved {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("FAIL {artist} - {title}: {e}");
+                    continue;
+                }
+            };
+            eprintln!("OK   {artist} - {title}: {} -> {}", src.label, &src.url[..src.url.len().min(100)]);
+            let decoded = rt.block_on(async {
+                tokio::task::spawn_blocking(move || {
+                    use rodio::Source;
+                    let cache_key = crate::cache::audio().key(
+                    "spotify:track:ytm-live-test",
+                    &cfg.audio_quality.to_string(),
+                    &cfg.source.to_string(),
+                );
+                let (mut d, _) = crate::player::open_decoder(&src, Some(cache_key))
+                    .map_err(|e| e.to_string())?;
+                    let samples: Vec<f32> = d.by_ref().take(4800).collect();
+                    Ok::<_, String>(samples.len())
+                })
+                .await
+                .unwrap()
+            });
+            match decoded {
+                Ok(n) => eprintln!("     decoded {n} samples"),
+                Err(e) => eprintln!("     DECODE FAIL: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires network access to public YouTube proxies"]
     fn resolves_and_proxies_low_and_high_quality() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {

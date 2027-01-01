@@ -137,8 +137,8 @@ or artist. Hide the entire view and its nav/chip entries with
 | `Space` | Pause / resume |
 | `n` / `s` | Next track / stop |
 | `+` / `-` | Volume up / down |
-| `r` | Cycle audio source (`auto` → `deezer` → `ytm` → `preview`) |
-| `Q` | Cycle audio quality (`low` → `medium` → `high` → `best`), saved to config |
+| `r` | Cycle audio source (`auto` → `deezer` → `ytm` → `preview`) and reload the current track |
+| `Q` | Cycle audio quality (`low` → `medium` → `high` → `best`), saved to config, and reload the current track |
 | `l` | Toggle synced lyrics view (`Esc` or click to close) |
 | `,` / `.` / `0` | Lyrics sync −100 ms / +100 ms / reset (in lyrics view) |
 | `R` / `A` / `E` | Song radio / Artist / Album of the selected track |

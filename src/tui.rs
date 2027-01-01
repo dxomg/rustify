@@ -2185,21 +2185,23 @@ impl App {
         self.settings.selected = next as usize;
     }
 
-    fn settings_step(&mut self, dir: i32) {
+    fn settings_step(&mut self, dir: i32, tx: &mpsc::UnboundedSender<Msg>) {
         if self.settings.tab == settings_ui::SettingsTab::Keys {
             if let Some(action) = Action::ALL.get(self.settings.selected).copied() {
                 self.settings.rebind = Some(action);
             }
             return;
         }
-        self.settings_change(dir);
+        self.settings_change(dir, tx);
     }
 
-    fn settings_change(&mut self, dir: i32) {
+    fn settings_change(&mut self, dir: i32, tx: &mpsc::UnboundedSender<Msg>) {
         let tab = self.settings.tab;
         let idx = self.settings.selected;
         let prev_mouse = self.cfg.ui.mouse;
         let prev_volume = self.cfg.volume;
+        let prev_source = self.cfg.source;
+        let prev_quality = self.cfg.audio_quality;
         // Text fields are only opened with Enter; cycling them is a no-op.
         let _ = settings_ui::cycle(&mut self.cfg, tab, idx, dir);
         if self.cfg.ui.mouse != prev_mouse {
@@ -2213,9 +2215,15 @@ impl App {
         }
         self.reload_theme();
         self.save_cfg();
+        if (self.cfg.source != prev_source || self.cfg.audio_quality != prev_quality)
+            && self.queue_index.is_some()
+        {
+            self.status = format!("Source: {} / {} — reloading track…", self.cfg.source, self.cfg.audio_quality);
+            self.play_current(tx.clone());
+        }
     }
 
-    fn settings_enter(&mut self) {
+    fn settings_enter(&mut self, tx: &mpsc::UnboundedSender<Msg>) {
         let tab = self.settings.tab;
         let idx = self.settings.selected;
         match tab {
@@ -2225,7 +2233,7 @@ impl App {
                 }
             }
             settings_ui::SettingsTab::Ui if idx == 1 => {
-                self.settings_change(1);
+                self.settings_change(1, tx);
             }
             settings_ui::SettingsTab::Theme if idx == 9 => {
                 self.cfg.theme.clear_overrides();
@@ -2262,12 +2270,12 @@ impl App {
                 self.settings.text_edit = Some((field, field.get(&self.cfg)));
             }
             _ => {
-                self.settings_change(1);
+                self.settings_change(1, tx);
             }
         }
     }
 
-    fn handle_settings_key(&mut self, key: crossterm::event::KeyEvent) {
+    fn handle_settings_key(&mut self, key: crossterm::event::KeyEvent, tx: &mpsc::UnboundedSender<Msg>) {
         self.rich_presence.set_config(&self.cfg);
         if let Some(action) = self.settings.rebind {
             match key.code {
@@ -2312,12 +2320,12 @@ impl App {
                 self.settings.selected = 0;
             }
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('+') | KeyCode::Char('=') => {
-                self.settings_step(1)
+                self.settings_step(1, tx)
             }
-            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('-') => self.settings_step(-1),
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('-') => self.settings_step(-1, tx),
             KeyCode::Down | KeyCode::Char('j') => self.settings_move(1),
             KeyCode::Up | KeyCode::Char('k') => self.settings_move(-1),
-            KeyCode::Enter => self.settings_enter(),
+            KeyCode::Enter => self.settings_enter(tx),
             _ => {}
         }
     }
@@ -2427,7 +2435,7 @@ impl App {
         }
 
         if self.show_settings {
-            self.handle_settings_key(key);
+            self.handle_settings_key(key, &tx);
             return;
         }
 
@@ -2610,12 +2618,22 @@ impl App {
                     Source::Preview => Source::Auto,
                 };
                 self.save_cfg();
-                self.status = format!("Source: {}", self.cfg.source);
+                if self.queue_index.is_some() {
+                    self.status = format!("Source: {} — reloading track…", self.cfg.source);
+                    self.play_current(tx);
+                } else {
+                    self.status = format!("Source: {}", self.cfg.source);
+                }
             }
             Some(Action::CycleQuality) => {
                 self.cfg.audio_quality = self.cfg.audio_quality.next();
                 self.save_cfg();
-                self.status = format!("Audio quality: {}", self.cfg.audio_quality);
+                if self.queue_index.is_some() {
+                    self.status = format!("Audio quality: {} — reloading track…", self.cfg.audio_quality);
+                    self.play_current(tx);
+                } else {
+                    self.status = format!("Audio quality: {}", self.cfg.audio_quality);
+                }
             }
             Some(Action::ToggleLyrics) => {
                 self.show_lyrics = !self.show_lyrics;

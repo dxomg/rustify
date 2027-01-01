@@ -93,11 +93,21 @@ impl PcmSource {
                 drop(s);
 
                 batch.clear();
-                for _ in 0..BATCH_SAMPLES {
-                    match decoder.next() {
-                        Some(sample) => batch.push(sample),
-                        None => break,
+                let pulled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    for _ in 0..BATCH_SAMPLES {
+                        match decoder.next() {
+                            Some(sample) => batch.push(sample),
+                            None => break,
+                        }
                     }
+                    true
+                }));
+                if pulled.is_err() {
+                    log::warn!("decoder panicked; ending playback cleanly");
+                    let mut s = lock.lock().unwrap();
+                    s.eof = true;
+                    cv.notify_all();
+                    break;
                 }
                 let short = batch.len() < BATCH_SAMPLES;
                 let mut s = lock.lock().unwrap();
