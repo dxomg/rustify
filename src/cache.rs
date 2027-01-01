@@ -481,8 +481,28 @@ impl<R: Read + Seek> Seek for CachedReader<R> {
         let new_pos = self.inner.seek(pos)?;
         if new_pos != self.pos {
             let mut st = self.state.lock().unwrap();
-            st.writer.take();
-            self.ok.store(false, Ordering::SeqCst);
+            let written = st.written;
+            if let Some(w) = st.writer.as_mut() {
+                if new_pos <= written {
+                    // Backward seek (common while demuxing WebM/MKV): rewind
+                    // and truncate the cache writer so `.part` stays a valid
+                    // contiguous prefix instead of aborting caching entirely.
+                    let _ = w.flush();
+                    let file = w.get_mut();
+                    if file.set_len(new_pos).is_ok()
+                        && file.seek(SeekFrom::Start(new_pos)).is_ok()
+                    {
+                        st.written = new_pos;
+                    } else {
+                        st.writer.take();
+                        self.ok.store(false, Ordering::SeqCst);
+                    }
+                } else {
+                    // Forward seek past cached bytes: the gap can't be mirrored.
+                    st.writer.take();
+                    self.ok.store(false, Ordering::SeqCst);
+                }
+            }
         }
         self.pos = new_pos;
         Ok(new_pos)
@@ -668,6 +688,35 @@ mod tests {
         assert_eq!(cache.get("k"), Some(dir.join("k.audio")));
         assert_eq!(fs::read(dir.join("k.audio")).unwrap(), data);
         assert!(cache.partial("k").is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn backward_seek_keeps_caching_contiguous_prefix() {
+        let dir = std::env::temp_dir().join(format!("rustify-cache-seek-{}", now_secs()));
+        let cache = AudioCache::new(dir.clone(), 10);
+        let data: Vec<u8> = (0..(MIN_PARTIAL_BYTES as usize * 2))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let (mut reader, ticket) = CachedReader::new_tagged(
+            std::io::Cursor::new(data.clone()),
+            &cache,
+            "seek".into(),
+            "mp3:128",
+            0,
+        )
+        .unwrap();
+        let mut head = vec![0u8; MIN_PARTIAL_BYTES as usize];
+        reader.read_exact(&mut head).unwrap();
+        // Demuxers like Symphonia's MKV reader seek backward while probing.
+        reader.seek(SeekFrom::Start(32)).unwrap();
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).unwrap();
+        drop(reader);
+        ticket.keep_partial(&cache);
+        let (_, len, _) = cache.partial("seek").expect("cache kept after backward seek");
+        assert_eq!(len, data.len() as u64);
+        assert_eq!(fs::read(dir.join("seek.part")).unwrap(), data);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -51,6 +51,9 @@ struct Inner {
     spectrum: Spectrum,
     sink: Mutex<Option<rodio::stream::MixerDeviceSink>>,
     stream_error: Arc<AtomicBool>,
+    /// Active cache ticket, finalized synchronously in `stop()` so a restarted
+    /// track immediately sees its freshly downloaded prefix.
+    ticket: Arc<Mutex<Option<CacheTicket>>>,
 }
 
 /// Non-blocking, controllable audio-only player.
@@ -72,6 +75,7 @@ impl AudioPlayer {
                 spectrum: Spectrum::default(),
                 sink: Mutex::new(None),
                 stream_error: Arc::new(AtomicBool::new(false)),
+                ticket: Arc::new(Mutex::new(None)),
             }),
         }
     }
@@ -147,6 +151,13 @@ impl AudioPlayer {
         if let Ok(mut guard) = self.inner.player.lock() {
             if let Some((_, player)) = guard.take() {
                 player.stop();
+            }
+        }
+        // Flush and publish the downloaded prefix *before* returning, so
+        // `play_current` sees it immediately when restarting this track.
+        if let Ok(mut slot) = self.inner.ticket.lock() {
+            if let Some(ticket) = slot.take() {
+                ticket.keep_partial(cache::audio());
             }
         }
     }
@@ -449,20 +460,12 @@ impl Inner {
     }
 }
 
-fn finish_tickets(
-    ticket: &mut Option<CacheTicket>,
-    splice: &Arc<Mutex<Option<CacheTicket>>>,
-    action: &str,
-) {
-    let tickets = [ticket.take(), splice.lock().unwrap().take()]
-        .into_iter()
-        .flatten();
-    for t in tickets {
-        match action {
-            "commit" => t.commit(cache::audio()),
-            "keep" => t.keep_partial(cache::audio()),
-            _ => t.abort(cache::audio()),
-        }
+fn finish_ticket(slot: &Arc<Mutex<Option<CacheTicket>>>, action: &str) {
+    let Some(ticket) = slot.lock().unwrap().take() else { return };
+    match action {
+        "commit" => ticket.commit(cache::audio()),
+        "keep" => ticket.keep_partial(cache::audio()),
+        _ => ticket.abort(cache::audio()),
     }
 }
 
@@ -488,23 +491,21 @@ fn play_inner(
     }
     let mut resume_at = Duration::ZERO;
     let mut last_err = String::new();
-    let mut ticket: Option<CacheTicket> = None;
-    let splice_ticket: Arc<Mutex<Option<CacheTicket>>> = Arc::new(Mutex::new(None));
     for attempt in 0..4 {
         if !current() {
-            finish_tickets(&mut ticket, &splice_ticket, "keep");
+            finish_ticket(&inner.ticket, "keep");
             return Ok(());
         }
         inner.stream_error.store(false, Ordering::SeqCst);
-        finish_tickets(&mut ticket, &splice_ticket, "abort");
+        finish_ticket(&inner.ticket, "abort");
         let (decoder, new_ticket) = open_decoder(
             source,
             if resume_at.is_zero() { cache_key.clone() } else { None },
             0,
         )?;
-        ticket = new_ticket;
+        *inner.ticket.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? = new_ticket;
         if !current() {
-            finish_tickets(&mut ticket, &splice_ticket, "keep");
+            finish_ticket(&inner.ticket, "keep");
             return Ok(());
         }
         let base: Box<dyn Source<Item = f32> + Send> = match pending.take() {
@@ -512,7 +513,7 @@ fn play_inner(
                 decoder,
                 p,
                 cache_key.clone(),
-                splice_ticket.clone(),
+                inner.ticket.clone(),
             )),
             None => decoder,
         };
@@ -557,16 +558,16 @@ fn play_inner(
                 if current() {
                     inner.paused.store(false, Ordering::SeqCst);
                     inner.done.store(true, Ordering::SeqCst);
-                    finish_tickets(&mut ticket, &splice_ticket, "commit");
+                    finish_ticket(&inner.ticket, "commit");
                 } else {
-                    finish_tickets(&mut ticket, &splice_ticket, "keep");
+                    finish_ticket(&inner.ticket, "keep");
                 }
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(80));
         };
         if !current() {
-            finish_tickets(&mut ticket, &splice_ticket, "keep");
+            finish_ticket(&inner.ticket, "keep");
             return Ok(());
         }
         if let Some(pos) = recovery_pos {
@@ -585,13 +586,13 @@ fn play_inner(
             };
             std::thread::sleep(Duration::from_millis(250 * (attempt + 1) as u64));
         } else {
-            finish_tickets(&mut ticket, &splice_ticket, "abort");
+            finish_ticket(&inner.ticket, "abort");
             return Err(PlayerError::Sink(format!(
                 "audio output failed repeatedly ({last_err})"
             )));
         }
     }
-    finish_tickets(&mut ticket, &splice_ticket, "abort");
+    finish_ticket(&inner.ticket, "abort");
     Ok(())
 }
 
@@ -599,6 +600,56 @@ fn play_inner(
 mod tests {
     use super::*;
     use crate::config::Source;
+
+    #[test]
+    #[ignore = "requires network access to public YouTube proxies"]
+    fn stop_publishes_partial_cache_immediately() {
+        use crate::config::{AudioQuality, Config};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cfg = Config {
+            source: Source::Ytm,
+            audio_quality: AudioQuality::Best,
+            ..Default::default()
+        };
+        let _ = cache::init(&cfg);
+        let track = crate::spotify::TrackInfo {
+            uri: "spotify:track:stop-flush-test".into(),
+            name: "Around the World".into(),
+            artists: vec!["Daft Punk".into()],
+            artist_uris: Vec::new(),
+            album: "Homework".into(),
+            album_uri: None,
+            cover_url: None,
+            isrc: None,
+            duration_ms: 430_000,
+        };
+        let src = rt
+            .block_on(crate::sources::resolve(&reqwest::Client::new(), &track, Source::Ytm, &cfg))
+            .expect("resolve YTM");
+        let fp = src.fingerprint.clone().expect("fingerprint");
+        let key = cache::audio().key(&track.uri, "best", "ytm");
+
+        let (mut decoder, ticket) = open_decoder(&src, Some(key.clone()), 0).expect("open decoder");
+        use rodio::Source as _;
+        // Pull enough audio to exceed the minimum reusable prefix.
+        for _ in 0..900_000 {
+            if decoder.next().is_none() {
+                break;
+            }
+        }
+        let player = AudioPlayer::new(0.8);
+        *player.inner.ticket.lock().unwrap() = ticket;
+        drop(decoder);
+
+        assert!(cache::audio().partial(&key).is_none(), "sidecar written only on stop/keep");
+        player.stop();
+        let (_, len, got_fp) = cache::audio().partial(&key).expect("partial published synchronously by stop()");
+        eprintln!("stop published {len} bytes with fingerprint {got_fp}");
+        assert!(len >= 128 * 1024);
+        assert_eq!(got_fp, fp);
+        cache::audio().remove_partial(&key);
+    }
 
     #[test]
     #[ignore = "requires network access to public YouTube proxies"]
