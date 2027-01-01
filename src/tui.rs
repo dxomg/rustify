@@ -58,8 +58,9 @@ enum Msg {
     Op(String),
     OpError(String),
     Media(MediaCommand),
-    Audio(AudioSource, TrackInfo, Option<String>),
-    Lyrics(Option<Lyrics>),
+    Audio(AudioSource, TrackInfo, Option<String>, u64),
+    Lyrics(Option<Lyrics>, u64),
+    ResolveError(String, u64),
     Error(String),
 }
 
@@ -294,6 +295,7 @@ struct App {
     queue_state: ListState,
     queue: Vec<TrackInfo>,
     queue_index: Option<usize>,
+    play_request_id: u64,
     now_playing: Option<TrackInfo>,
     audio_label: String,
     status: String,
@@ -395,6 +397,7 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         queue_state: ListState::default(),
         queue: Vec::new(),
         queue_index: None,
+        play_request_id: 0,
         now_playing: None,
         audio_label: String::new(),
         status: "Loading your playlists…".to_string(),
@@ -1085,6 +1088,8 @@ impl App {
         let Some(track) = self.queue.get(idx).cloned() else {
             return;
         };
+        self.play_request_id = self.play_request_id.wrapping_add(1);
+        let req_id = self.play_request_id;
         self.status = format!("Resolving audio for {}…", track.name);
         self.resolving = true;
         self.now_playing = Some(track.clone());
@@ -1097,7 +1102,7 @@ impl App {
         let lyric_tx = tx.clone();
         tokio::spawn(async move {
             let lyrics = fetch_lyrics(&lyric_http, &lyric_track, &lyric_cfg.lyrics).await;
-            let _ = lyric_tx.send(Msg::Lyrics(lyrics));
+            let _ = lyric_tx.send(Msg::Lyrics(lyrics, req_id));
         });
         let cache_key = cache::audio().key(
             &track.uri,
@@ -1114,7 +1119,7 @@ impl App {
                 deezer_id: None,
                 cached_path: Some(path),
             };
-            let _ = tx.send(Msg::Audio(cached, track, None));
+            let _ = tx.send(Msg::Audio(cached, track, None, req_id));
             return;
         }
         let http = self.http.clone();
@@ -1122,10 +1127,10 @@ impl App {
         tokio::spawn(async move {
             match sources::resolve(&http, &track, cfg.source, &cfg).await {
                 Ok(audio) => {
-                    let _ = tx.send(Msg::Audio(audio, track, Some(cache_key)));
+                    let _ = tx.send(Msg::Audio(audio, track, Some(cache_key), req_id));
                 }
                 Err(err) => {
-                    let _ = tx.send(Msg::Error(err.to_string()));
+                    let _ = tx.send(Msg::ResolveError(err.to_string(), req_id));
                 }
             }
         });
@@ -1139,6 +1144,7 @@ impl App {
                 self.play_current(tx);
             }
             _ => {
+                self.play_request_id = self.play_request_id.wrapping_add(1);
                 self.player.stop();
                 self.resolving = false;
                 self.now_playing = None;
@@ -1262,6 +1268,7 @@ impl App {
     }
 
     fn stop_playback(&mut self) {
+        self.play_request_id = self.play_request_id.wrapping_add(1);
         self.track_started_at = None;
         self.player.stop();
         self.resolving = false;
@@ -1725,8 +1732,9 @@ impl App {
                 | Msg::Op(_)
                 | Msg::OpError(_)
                 | Msg::Media(_)
-                | Msg::Audio(_, _, _)
-                | Msg::Lyrics(_)
+                | Msg::Audio(_, _, _, _)
+                | Msg::Lyrics(_, _)
+                | Msg::ResolveError(_, _)
         ) {
             self.status_error = false;
         }
@@ -1863,7 +1871,10 @@ impl App {
                     let _ = sp.playlists().await.map(|p| tx2.send(Msg::PlaylistsRefreshed(p)));
                 });
             }
-            Msg::Audio(audio, track, cache_key) => {
+            Msg::Audio(audio, track, cache_key, req_id) => {
+                if req_id != self.play_request_id {
+                    return;
+                }
                 self.resolving = false;
                 self.track_started_at = Some(std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1873,8 +1884,21 @@ impl App {
                 self.status = format!("Playing {} — {} ({:?})", track.name, audio.label, audio.via);
                 self.player.play(audio, cache_key);
             }
-            Msg::Lyrics(lyrics) => {
+            Msg::Lyrics(lyrics, req_id) => {
+                if req_id != self.play_request_id {
+                    return;
+                }
                 self.lyrics = lyrics;
+            }
+            Msg::ResolveError(err, req_id) => {
+                if req_id != self.play_request_id {
+                    return;
+                }
+                self.loading = false;
+                self.resolving = false;
+                self.now_playing = None;
+                self.status = err;
+                self.status_error = true;
             }
             Msg::OpError(err) => {
                 self.loading = false;
@@ -2248,9 +2272,10 @@ impl App {
                             let http = self.http.clone();
                             let cfg = self.cfg.clone();
                             let tx = tx.clone();
+                            let req_id = self.play_request_id;
                             tokio::spawn(async move {
                                 let lyrics = fetch_lyrics(&http, &track, &cfg.lyrics).await;
-                                let _ = tx.send(Msg::Lyrics(lyrics));
+                                let _ = tx.send(Msg::Lyrics(lyrics, req_id));
                             });
                         }
                         self.status = "Refreshing lyrics…".into();
