@@ -349,6 +349,8 @@ struct App {
     presence_anchor: Option<(i64, std::time::Instant, Duration)>,
     /// Last position written to `last_played.json` (throttles tick saves).
     last_saved_pos_ms: u64,
+    /// Queue URIs last written to `last_played.json` (forces save on queue edits).
+    last_saved_queue: Vec<String>,
     rects: LayoutRects,
 }
 
@@ -458,6 +460,7 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         lyrics: None,
         presence_anchor: None,
         last_saved_pos_ms: 0,
+        last_saved_queue: Vec::new(),
         rects: LayoutRects::default(),
     };
     log::info!(
@@ -484,9 +487,26 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         let pos = Duration::from_millis(
             last.position_ms.min(last.track.duration_ms.max(0) as u64),
         );
-        app.queue = vec![last.track.clone()];
-        app.queue_index = Some(0);
+        let mut queue = last.queue;
+        if queue.is_empty() {
+            queue.push(last.track.clone());
+        }
+        let idx = last
+            .queue_index
+            .filter(|i| *i < queue.len())
+            .unwrap_or_else(|| {
+                queue
+                    .iter()
+                    .position(|t| t.uri == last.track.uri)
+                    .unwrap_or(0)
+            });
+        if queue[idx].uri != last.track.uri {
+            queue[idx] = last.track.clone();
+        }
+        app.queue = queue;
+        app.queue_index = Some(idx);
         app.now_playing = Some(last.track.clone());
+        app.last_saved_queue = app.queue.iter().map(|t| t.uri.clone()).collect();
         app.player.set_resume_position(pos);
         app.play_current(tx.clone());
         app.status = format!(
@@ -1548,11 +1568,19 @@ impl App {
             return;
         };
         let pos_ms = self.player.position().as_millis() as u64;
-        if !force && pos_ms.abs_diff(self.last_saved_pos_ms) < 2000 {
+        let queue_uris: Vec<String> = self.queue.iter().map(|t| t.uri.clone()).collect();
+        let queue_changed = queue_uris != self.last_saved_queue;
+        if !force && !queue_changed && pos_ms.abs_diff(self.last_saved_pos_ms) < 2000 {
             return;
         }
-        crate::last_played::save(&track, Duration::from_millis(pos_ms));
+        crate::last_played::save(
+            &track,
+            Duration::from_millis(pos_ms),
+            &self.queue,
+            self.queue_index,
+        );
         self.last_saved_pos_ms = pos_ms;
+        self.last_saved_queue = queue_uris;
     }
 
     fn stop_playback(&mut self) {
