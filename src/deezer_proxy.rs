@@ -214,19 +214,52 @@ async fn fetch_pool(client: &reqwest::Client) -> Vec<Instance> {
         .collect()
 }
 
+static DISCOVERING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DISCOVERY_DONE: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+fn discovery_notify() -> &'static tokio::sync::Notify {
+    DISCOVERY_DONE.get_or_init(tokio::sync::Notify::new)
+}
+
+fn spawn_discovery(client: &reqwest::Client) -> bool {
+    use std::sync::atomic::Ordering;
+    if DISCOVERING.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let client = client.clone();
+    tokio::spawn(async move {
+        let discovered = fetch_pool(&client).await;
+        if !discovered.is_empty() {
+            let mut r = registry().write().unwrap();
+            let mut merged = seeds();
+            merged.extend(discovered);
+            r.instances = merged;
+        }
+        {
+            let mut r = registry().write().unwrap();
+            r.fetched = Instant::now();
+        }
+        DISCOVERING.store(false, Ordering::SeqCst);
+        discovery_notify().notify_waiters();
+    });
+    true
+}
+
+/// Return configured + known-good + seed instances immediately; refresh the
+/// public pool feed in the background so cold starts never wait on it.
 async fn instances(client: &reqwest::Client, cfg: &Config) -> Vec<Instance> {
+    let stale = registry().read().unwrap().fetched.elapsed() >= DISCOVERY_TTL;
+    if stale {
+        spawn_discovery(client);
+    }
     let mut list = Vec::new();
     {
         let r = registry().read().unwrap();
-        // Recently working instances first.
         list.extend(r.good.iter().map(|(base, shape)| Instance {
             base: base.clone(),
             shape: Some(*shape),
         }));
-        let need_discovery = r.fetched.elapsed() >= DISCOVERY_TTL;
-        if !need_discovery {
-            list.extend(r.instances.iter().cloned());
-        }
+        list.extend(r.instances.iter().cloned());
     }
     if let Some(base) = cfg.dzmedia_url.as_deref().and_then(normalize) {
         list.insert(0, Instance { base, shape: Some(Shape::Dzmedia) });
@@ -238,29 +271,21 @@ async fn instances(client: &reqwest::Client, cfg: &Config) -> Vec<Instance> {
             }
         }
     }
-    let stale = registry().read().unwrap().fetched.elapsed() >= DISCOVERY_TTL;
-    let discovered = if stale {
-        fetch_pool(client).await
-    } else {
-        Vec::new()
-    };
-    if !discovered.is_empty() {
-        let mut r = registry().write().unwrap();
-        let mut merged = seeds();
-        merged.extend(discovered);
-        r.instances = merged;
-        r.fetched = Instant::now();
-    }
-    // Always include the seed/discovered pool, even when the discovery feed is down.
-    list.extend(registry().read().unwrap().instances.iter().cloned());
     let mut seen = std::collections::HashSet::new();
     list.retain(|i| seen.insert(i.base.clone()));
     list.truncate(MAX_INSTANCES);
     list
 }
 
+async fn await_discovery(client: &reqwest::Client) {
+    if spawn_discovery(client) {
+        discovery_notify().notified().await;
+    }
+}
+
 /// Eagerly discover Deezer proxy instances in the background at startup.
 pub async fn warm_up(client: &reqwest::Client) -> usize {
+    spawn_discovery(client);
     instances(client, &Config::default()).await.len()
 }
 
@@ -450,7 +475,6 @@ pub async fn resolve(
     track: &TrackInfo,
     cfg: &Config,
 ) -> Result<AudioSource, String> {
-    let list = instances(client, cfg).await;
     let candidates = crate::sources::deezer_search(client, track)
         .await
         .map_err(|e| format!("Deezer catalogue: {e}"))?;
@@ -461,6 +485,49 @@ pub async fn resolve(
     let deadline = Instant::now() + Duration::from_secs(30);
 
     let mut failures = Vec::new();
+    if let Some(src) = try_instances(
+        client,
+        &instances(client, cfg).await,
+        dz.id,
+        isrc.as_deref(),
+        cfg.audio_quality,
+        deadline,
+        &mut failures,
+    )
+    .await
+    {
+        return Ok(src);
+    }
+    await_discovery(client).await;
+    if let Some(src) = try_instances(
+        client,
+        &instances(client, cfg).await,
+        dz.id,
+        isrc.as_deref(),
+        cfg.audio_quality,
+        deadline,
+        &mut failures,
+    )
+    .await
+    {
+        return Ok(src);
+    }
+    Err(format!(
+        "no working Deezer proxy (tried {} combinations: {})",
+        failures.len(),
+        failures.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+    ))
+}
+
+async fn try_instances(
+    client: &reqwest::Client,
+    list: &[Instance],
+    id: u64,
+    isrc: Option<&str>,
+    quality: AudioQuality,
+    deadline: Instant,
+    failures: &mut Vec<String>,
+) -> Option<AudioSource> {
     for inst in list.iter().take(MAX_INSTANCES) {
         if Instant::now() >= deadline {
             break;
@@ -471,21 +538,17 @@ pub async fn resolve(
         };
         for shape in shapes {
             let result = match shape {
-                Shape::Dzmedia => try_dzmedia(client, &inst.base, dz.id, cfg.audio_quality).await,
-                _ => try_stream_shape(client, &inst.base, shape, isrc.as_deref(), dz.id).await,
+                Shape::Dzmedia => try_dzmedia(client, &inst.base, id, quality).await,
+                _ => try_stream_shape(client, &inst.base, shape, isrc, id).await,
             };
             if let Some(src) = result {
                 note_good(&inst.base, shape);
-                return Ok(src);
+                return Some(src);
             }
             failures.push(format!("{}({shape:?})", inst.base));
         }
     }
-    Err(format!(
-        "no working Deezer proxy (tried {} combinations: {})",
-        failures.len(),
-        failures.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
-    ))
+    None
 }
 
 #[cfg(test)]

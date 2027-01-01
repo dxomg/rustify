@@ -219,29 +219,58 @@ async fn fetch_piped_json(client: &reqwest::Client) -> Vec<Instance> {
         .collect()
 }
 
-async fn instances(client: &reqwest::Client) -> Vec<Instance> {
-    {
-        let r = registry().read().unwrap();
-        if r.fetched.elapsed() < DISCOVERY_TTL {
-            return ordered(&r.instances, &r.good);
-        }
+static DISCOVERING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DISCOVERY_DONE: OnceLock<tokio::sync::Notify> = OnceLock::new();
+
+fn discovery_notify() -> &'static tokio::sync::Notify {
+    DISCOVERY_DONE.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Refresh registries in the background; never blocks track resolution.
+fn spawn_discovery(client: &reqwest::Client) -> bool {
+    use std::sync::atomic::Ordering;
+    if DISCOVERING.swap(true, Ordering::SeqCst) {
+        return false;
     }
-    let (inv, docs, piped_json) = tokio::join!(
-        fetch_invidious(client),
-        fetch_piped_docs(client),
-        fetch_piped_json(client),
-    );
-    let mut found = seeds();
-    found.extend(inv);
-    found.extend(docs);
-    found.extend(piped_json);
-    let mut seen = std::collections::HashSet::new();
-    found.retain(|i| seen.insert(i.base.clone()));
-    {
-        let mut r = registry().write().unwrap();
-        r.instances = found;
-        r.fetched = Instant::now();
-        return ordered(&r.instances, &r.good);
+    let client = client.clone();
+    tokio::spawn(async move {
+        let (inv, docs, piped_json) = tokio::join!(
+            fetch_invidious(&client),
+            fetch_piped_docs(&client),
+            fetch_piped_json(&client),
+        );
+        let mut found = seeds();
+        found.extend(inv);
+        found.extend(docs);
+        found.extend(piped_json);
+        let mut seen = std::collections::HashSet::new();
+        found.retain(|i| seen.insert(i.base.clone()));
+        {
+            let mut r = registry().write().unwrap();
+            r.instances = found;
+            r.fetched = Instant::now();
+        }
+        DISCOVERING.store(false, Ordering::SeqCst);
+        discovery_notify().notify_waiters();
+    });
+    true
+}
+
+/// Return known-good + cached/seed instances immediately; kick off background
+/// registry discovery when stale so a cold start never waits on registries.
+async fn instances(client: &reqwest::Client) -> Vec<Instance> {
+    let stale = registry().read().unwrap().fetched.elapsed() >= DISCOVERY_TTL;
+    if stale {
+        spawn_discovery(client);
+    }
+    let r = registry().read().unwrap();
+    ordered(&r.instances, &r.good)
+}
+
+/// Wait for an in-flight registry refresh, if any.
+async fn await_discovery(client: &reqwest::Client) {
+    if spawn_discovery(client) {
+        discovery_notify().notified().await;
     }
 }
 
@@ -550,7 +579,7 @@ async fn verify(client: &reqwest::Client, url: &str, base: &str) -> bool {
         .header("User-Agent", BROWSER_UA)
         .header("Referer", format!("{base}/"))
         .header("Range", "bytes=0-1023")
-        .timeout(REQUEST_TIMEOUT)
+        .timeout(Duration::from_secs(4))
         .send()
         .await
     else { return false };
@@ -562,6 +591,7 @@ async fn verify(client: &reqwest::Client, url: &str, base: &str) -> bool {
 
 /// Eagerly discover public proxy instances in the background at startup.
 pub async fn warm_up(client: &reqwest::Client) -> usize {
+    spawn_discovery(client);
     instances(client).await.len()
 }
 
@@ -572,7 +602,6 @@ pub async fn resolve(
     track: &TrackInfo,
     quality: AudioQuality,
 ) -> Result<AudioSource, String> {
-    let list = instances(client).await;
     let artist = track.artists.first().cloned().unwrap_or_default();
     let query = format!("{artist} - {}", track.name);
     let expected = format!("{artist} {}", track.name);
@@ -580,15 +609,62 @@ pub async fn resolve(
     let deadline = Instant::now() + Duration::from_secs(35);
 
     let mut failures = Vec::new();
+    // First pass uses known-good + seed instances immediately (no registry wait).
+    if let Some(src) = try_instances(
+        client,
+        &instances(client).await,
+        &query,
+        &expected,
+        secs,
+        quality,
+        deadline,
+        &mut failures,
+    )
+    .await
+    {
+        return Ok(src);
+    }
+    // Only if the fast pass failed, wait for background registry discovery
+    // and try the freshly discovered instances.
+    await_discovery(client).await;
+    if let Some(src) = try_instances(
+        client,
+        &instances(client).await,
+        &query,
+        &expected,
+        secs,
+        quality,
+        deadline,
+        &mut failures,
+    )
+    .await
+    {
+        return Ok(src);
+    }
+    Err(format!(
+        "no working public YouTube proxy (tried {} instances: {})",
+        failures.len(),
+        failures.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+    ))
+}
+
+async fn try_instances(
+    client: &reqwest::Client,
+    list: &[Instance],
+    query: &str,
+    expected: &str,
+    secs: Option<i64>,
+    quality: AudioQuality,
+    deadline: Instant,
+    failures: &mut Vec<String>,
+) -> Option<AudioSource> {
     for inst in list.iter().take(MAX_INSTANCES) {
         if Instant::now() >= deadline {
             break;
         }
         let video_id = match inst.kind {
-            ProxyKind::Invidious => {
-                search_invidious(client, &inst.base, &query, &expected, secs).await
-            }
-            ProxyKind::Piped => search_piped(client, &inst.base, &query, &expected, secs).await,
+            ProxyKind::Invidious => search_invidious(client, &inst.base, query, expected, secs).await,
+            ProxyKind::Piped => search_piped(client, &inst.base, query, expected, secs).await,
         };
         let Some(video_id) = video_id else {
             failures.push(format!("{}(search)", inst.base));
@@ -607,7 +683,7 @@ pub async fn resolve(
             continue;
         }
         note_good(&inst.base);
-        return Ok(AudioSource {
+        return Some(AudioSource {
             url: chosen.url,
             headers: vec![
                 ("User-Agent".into(), BROWSER_UA.into()),
@@ -621,11 +697,7 @@ pub async fn resolve(
             fingerprint: Some(format!("ytm:{}:{}", chosen.container, chosen.bitrate)),
         });
     }
-    Err(format!(
-        "no working public YouTube proxy (tried {} instances: {})",
-        failures.len(),
-        failures.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
-    ))
+    None
 }
 
 #[cfg(test)]
@@ -706,7 +778,9 @@ mod live_tests {
                 isrc: None,
                 duration_ms,
             };
+            let started = Instant::now();
             let resolved = rt.block_on(sources::resolve(&client, &track, Source::Ytm, &cfg));
+            eprintln!("     resolve took {:?}", started.elapsed());
             let src = match resolved {
                 Ok(s) => s,
                 Err(e) => {
