@@ -1396,9 +1396,11 @@ impl App {
                     cur.saturating_sub(Duration::from_micros(offset_us.unsigned_abs()))
                 };
                 self.player.seek(target);
+                self.publish_media();
             }
             MediaCommand::SetPosition(us) => {
                 self.player.seek(Duration::from_micros(us.max(0) as u64));
+                self.publish_media();
             }
             MediaCommand::Volume(v) => {
                 self.player.set_volume(v as f32);
@@ -1575,6 +1577,7 @@ impl App {
             } else {
                 "Resumed".into()
             };
+            self.publish_media();
         }
     }
 
@@ -2017,6 +2020,7 @@ impl App {
         let target = Duration::from_millis((ratio * track.duration_ms.max(0) as f64) as u64);
         self.player.seek(target);
         self.status = format!("Seeked to {:02}:{:02}", target.as_secs() / 60, target.as_secs() % 60);
+        self.publish_media();
     }
 
     fn handle(&mut self, msg: Msg, tx: &mpsc::UnboundedSender<Msg>) {

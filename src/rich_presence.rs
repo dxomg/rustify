@@ -145,11 +145,12 @@ impl RichPresence {
                     && prev.album == state.album
                     && prev.cover_url == state.cover_url
                     && prev.playing == state.playing;
-                let timestamps_close = (prev.started_at - state.started_at).abs() <= 2
-                    && (prev.ends_at - state.ends_at).abs() <= 2;
-                // Discord advances its own clock between updates; only resend
-                // when content or timestamps actually changed (or keepalive).
-                if same_content && (timestamps_close || now.saturating_sub(*at) < 30) {
+                let timestamps_same =
+                    prev.started_at == state.started_at && prev.ends_at == state.ends_at;
+                // Discord advances its own clock between updates, so skip only
+                // identical snapshots; any timestamp shift (even a 1s seek)
+                // resyncs immediately, with a 30s keepalive for static state.
+                if same_content && timestamps_same && now.saturating_sub(*at) < 30 {
                     return;
                 }
             }
@@ -250,6 +251,38 @@ mod tests {
     fn clear_payload_uses_null_activity() {
         let p = activity_payload(None);
         assert_eq!(p["args"]["activity"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn small_seek_resyncs_timestamps() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let rp = RichPresence {
+            tx,
+            client_id: Arc::new(Mutex::new(None)),
+            enabled: true,
+            last: Arc::new(Mutex::new(None)),
+            seq: Arc::new(AtomicU64::new(0)),
+        };
+        let mut state = PresenceState {
+            title: "Around the World".into(),
+            artist: "Daft Punk".into(),
+            album: "Homework".into(),
+            cover_url: None,
+            playing: true,
+            started_at: 1000,
+            ends_at: 1429,
+        };
+        rp.update(state.clone());
+        assert!(rx.try_recv().is_ok());
+        rp.update(state.clone());
+        assert!(rx.try_recv().is_err(), "identical state should be deduped");
+
+        // A 1-second forward seek shifts both timestamps; Discord must resync.
+        state.started_at -= 1;
+        state.ends_at -= 1;
+        rp.update(state);
+        let (_, sent) = rx.try_recv().expect("small seek must resync timestamps");
+        assert_eq!(sent.unwrap().started_at, 999);
     }
 }
 
