@@ -130,6 +130,10 @@ impl AudioCache {
         format!("{:016x}", hasher.finish())
     }
 
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     fn path(&self, key: &str) -> PathBuf {
         self.dir.join(format!("{key}.audio"))
     }

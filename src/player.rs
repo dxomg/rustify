@@ -1,6 +1,7 @@
 use std::{
     fs,
     io::{self, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -199,16 +200,19 @@ impl AudioPlayer {
 /// Freshly resolved audio stream that replaces a cached prefix once it arrives.
 pub struct PendingStream {
     pub rx: tokio::sync::oneshot::Receiver<AudioSource>,
+    pub cached_path: PathBuf,
     pub cached_len: u64,
     pub expected_fingerprint: String,
 }
 
-/// Input stream used by decoders: local cached file, HTTP stream, or an HTTP
-/// stream that is simultaneously mirrored into the song cache.
+/// Input stream used by decoders: local cached file, HTTP stream, an HTTP
+/// stream mirrored into the song cache, or a cached prefix seamlessly joined
+/// to the live HTTP stream.
 enum AudioInput {
     File(fs::File),
     Http(HttpStream),
     Caching(cache::CachedReader<HttpStream>),
+    Hybrid(HybridInput),
 }
 
 impl Read for AudioInput {
@@ -217,6 +221,7 @@ impl Read for AudioInput {
             Self::File(r) => r.read(buf),
             Self::Http(r) => r.read(buf),
             Self::Caching(r) => r.read(buf),
+            Self::Hybrid(r) => r.read(buf),
         }
     }
 }
@@ -227,6 +232,7 @@ impl Seek for AudioInput {
             Self::File(r) => r.seek(pos),
             Self::Http(r) => r.seek(pos),
             Self::Caching(r) => r.seek(pos),
+            Self::Hybrid(r) => r.seek(pos),
         }
     }
 }
@@ -268,12 +274,153 @@ impl Source for Prefixed {
     }
 }
 
+/// Discard the decoded samples corresponding to a cached prefix when opening
+/// the same stream from byte 0, so the live half begins at the exact sample
+/// where the cached prefix ended.
+struct SkipSamples {
+    inner: Box<dyn Source<Item = f32> + Send>,
+    remaining: u64,
+}
+
+impl SkipSamples {
+    fn new(inner: Box<dyn Source<Item = f32> + Send>, remaining: u64) -> Self {
+        Self { inner, remaining }
+    }
+}
+
+impl Iterator for SkipSamples {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.remaining > 0 {
+            self.inner.next()?;
+            self.remaining -= 1;
+        }
+        self.inner.next()
+    }
+}
+
+impl Source for SkipSamples {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> std::num::NonZeroU16 {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> std::num::NonZeroU32 {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.remaining = 0;
+        self.inner.try_seek(pos)
+    }
+}
+
+/// Presents `[0..prefix_len)` from the cached prefix file followed by the live
+/// HTTP stream, so demuxers always see the container header at byte 0 while
+/// the prefix is never re-downloaded.
+struct HybridInput {
+    prefix: fs::File,
+    prefix_len: u64,
+    tail: Box<AudioInput>,
+    pos: u64,
+    total: Option<u64>,
+}
+
+impl HybridInput {
+    fn open(
+        source: &AudioSource,
+        cache_key: Option<String>,
+        prefix_path: &Path,
+        prefix_len: u64,
+    ) -> Result<(Self, Option<CacheTicket>), PlayerError> {
+        let prefix = fs::File::open(prefix_path)?;
+        if prefix.metadata()?.len() < prefix_len {
+            return Err(io::Error::other("cached prefix shorter than expected").into());
+        }
+        let stream = HttpStream::open_from(source, source.deezer_id, prefix_len)?;
+        let total = stream.total_len();
+        let (tail, ticket) = if let Some(key) = cache_key {
+            let fingerprint = source.fingerprint.clone().unwrap_or_default();
+            let (reader, ticket) = cache::CachedReader::new_tagged(
+                stream,
+                cache::audio(),
+                key,
+                &fingerprint,
+                prefix_len,
+            )?;
+            (AudioInput::Caching(reader), Some(ticket))
+        } else {
+            (AudioInput::Http(stream), None)
+        };
+        Ok((
+            Self { prefix, prefix_len, tail: Box::new(tail), pos: 0, total },
+            ticket,
+        ))
+    }
+}
+
+impl Read for HybridInput {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.prefix_len {
+            let want = (out.len() as u64).min(self.prefix_len - self.pos) as usize;
+            let n = self.prefix.read(&mut out[..want])?;
+            if n > 0 {
+                self.pos += n as u64;
+            }
+            return Ok(n);
+        }
+        let n = self.tail.read(out)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for HybridInput {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let end = self.total.unwrap_or(self.prefix_len) as i64;
+        let target = match style {
+            SeekFrom::Start(v) => v as i64,
+            SeekFrom::Current(v) => self.pos as i64 + v,
+            SeekFrom::End(v) => end + v,
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "negative seek in hybrid audio stream",
+            ));
+        }
+        let t = target as u64;
+        if t <= self.prefix_len {
+            if self.pos > self.prefix_len {
+                // Reset the tail to the handoff boundary; for a CachedReader
+                // this rewinds/truncates the appended cache to prefix_len.
+                self.tail.seek(SeekFrom::Start(self.prefix_len))?;
+            }
+            let p = self.prefix.seek(SeekFrom::Start(t))?;
+            self.pos = p;
+            Ok(p)
+        } else {
+            let p = self.tail.seek(SeekFrom::Start(t))?;
+            self.pos = p;
+            Ok(p)
+        }
+    }
+}
+
 /// Decode a cached prefix first, then seamlessly continue with decoded PCM
-/// from the freshly resolved live stream starting at the exact cached byte
-/// offset. Both halves have the same format fingerprint, so sample boundaries
-/// line up and playback never restarts or waits on the network at the switch.
+/// from the freshly resolved live stream. Both halves are the same container
+/// from byte 0, so sample boundaries line up exactly on the handoff.
 struct SpliceSource {
     first: Option<Box<dyn Source<Item = f32> + Send>>,
+    first_samples: u64,
     pending: Option<PendingStream>,
     cache_key: Option<String>,
     ticket_slot: Arc<Mutex<Option<CacheTicket>>>,
@@ -294,6 +441,7 @@ impl SpliceSource {
         let total_duration = first.total_duration();
         Self {
             first: Some(first),
+            first_samples: 0,
             pending: Some(pending),
             cache_key,
             ticket_slot,
@@ -314,12 +462,42 @@ impl SpliceSource {
                 cache::audio().remove_partial(k);
             }
         }
-        let offset = if same_fmt { pending.cached_len } else { 0 };
-        // If the partial file disappeared (e.g. evicted), fall back to a fresh stream.
-        let opened = open_decoder(&resolved, key.clone(), offset)
-            .or_else(|_| open_decoder(&resolved, key, 0));
+        let mut spliced = false;
+        let opened = if same_fmt {
+            match open_spliced_decoder(
+                &resolved,
+                key.clone(),
+                &pending.cached_path,
+                pending.cached_len,
+                self.first_samples,
+            ) {
+                Ok(ok) => {
+                    spliced = true;
+                    Ok(ok)
+                }
+                Err(e) => {
+                    log::warn!("spliced live handoff failed ({e}); restarting stream from byte 0");
+                    if let Some(k) = &key {
+                        cache::audio().remove_partial(k);
+                    }
+                    open_decoder(&resolved, key.clone())
+                }
+            }
+        } else {
+            open_decoder(&resolved, key.clone())
+        };
         match opened {
-            Ok((decoder, ticket)) => {
+            Ok((mut decoder, ticket)) => {
+                if !spliced {
+                    let frame_rate =
+                        self.channels.get() as f64 * self.sample_rate.get() as f64;
+                    let pos = Duration::from_secs_f64(self.first_samples as f64 / frame_rate);
+                    if !pos.is_zero() {
+                        if let Err(e) = decoder.try_seek(pos) {
+                            log::warn!("seek after cache handoff failed: {e}");
+                        }
+                    }
+                }
                 *self.ticket_slot.lock().unwrap() = ticket;
                 Some(decoder)
             }
@@ -338,6 +516,7 @@ impl Iterator for SpliceSource {
         loop {
             if let Some(first) = self.first.as_mut() {
                 if let Some(sample) = first.next() {
+                    self.first_samples += 1;
                     return Some(sample);
                 }
             }
@@ -374,7 +553,7 @@ impl Source for SpliceSource {
                 .rx
                 .blocking_recv()
                 .map_err(|_| SeekError::Other(Arc::new(io::Error::other("live stream unavailable"))))?;
-            let (mut decoder, _ticket) = open_decoder(&resolved, None, 0)
+            let (mut decoder, _ticket) = open_decoder(&resolved, None)
                 .map_err(|e| SeekError::Other(Arc::new(io::Error::other(e.to_string()))))?;
             decoder.try_seek(pos)?;
             if let Some(t) = self.ticket_slot.lock().unwrap().take() {
@@ -393,27 +572,51 @@ impl Source for SpliceSource {
     }
 }
 
+/// Open a spliced decoder whose input is the cached prefix joined to the live
+/// stream. `skip_samples` is the exact number of decoded samples in the prefix.
+fn open_spliced_decoder(
+    source: &AudioSource,
+    cache_key: Option<String>,
+    prefix_path: &Path,
+    prefix_len: u64,
+    skip_samples: u64,
+) -> Result<(Box<dyn Source<Item = f32> + Send>, Option<CacheTicket>), PlayerError> {
+    let (decoder, ticket) = open_decoder_with(|| {
+        HybridInput::open(source, cache_key.clone(), prefix_path, prefix_len).map(|(input, ticket)| {
+            let total = input.total;
+            (AudioInput::Hybrid(input), total, ticket)
+        })
+    })?;
+    let decoder: Box<dyn Source<Item = f32> + Send> = if skip_samples > 0 {
+        Box::new(SkipSamples::new(decoder, skip_samples))
+    } else {
+        decoder
+    };
+    Ok((decoder, ticket))
+}
+
 /// Create a decoder for `source` (WebM/Opus or anything Symphonia supports),
-/// optionally mirroring the stream into the song cache from byte `offset`.
+/// optionally mirroring the stream into the song cache.
 pub(crate) fn open_decoder(
     source: &AudioSource,
     cache_key: Option<String>,
-    offset: u64,
 ) -> Result<(Box<dyn Source<Item = f32> + Send>, Option<CacheTicket>), PlayerError> {
-    let (mut input, total, ticket) = reopen_input(source, cache_key.clone(), offset)?;
+    open_decoder_with(|| reopen_input(source, cache_key.clone()))
+}
 
-    // Sniff container bytes on fresh streams instead of trusting the proxy's
-    // `label`/`container` string. When resuming at `offset > 0`, the byte at
-    // that position is mid-stream, so use the format fingerprint instead.
-    let is_webm = if offset > 0 {
-        source.label.contains("(webm)")
-            || source.fingerprint.as_deref().is_some_and(|f| f.contains("webm"))
-    } else {
-        let mut magic = [0u8; 12];
-        let _ = input.read(&mut magic);
-        let _ = input.seek(SeekFrom::Start(offset));
-        magic.starts_with(b"\x1a\x45\xdf\xa3")
-    };
+/// Probe from byte 0 (never mid-container) and pick WebM/Opus or Symphonia,
+/// falling back to the other decoder when probing fails or yields no PCM.
+fn open_decoder_with<F>(
+    mut make_input: F,
+) -> Result<(Box<dyn Source<Item = f32> + Send>, Option<CacheTicket>), PlayerError>
+where
+    F: FnMut() -> Result<(AudioInput, Option<u64>, Option<CacheTicket>), PlayerError>,
+{
+    let (mut input, total, ticket) = make_input()?;
+    let mut magic = [0u8; 12];
+    let _ = input.read(&mut magic);
+    input.seek(SeekFrom::Start(0))?;
+    let is_webm = magic.starts_with(b"\x1a\x45\xdf\xa3");
     if is_webm {
         match WebmOpusSource::open(input, total) {
             Ok(decoder) => return Ok((Box::new(decoder), ticket)),
@@ -421,7 +624,8 @@ pub(crate) fn open_decoder(
                 log::warn!("WebM/Opus decoder failed ({err}); retrying Symphonia");
             }
         }
-        let (input, total, ticket) = reopen_input(source, None, 0)?;
+        drop(ticket);
+        let (input, total, ticket) = make_input()?;
         let mut builder = Decoder::builder().with_data(input);
         if let Some(len) = total {
             builder = builder.with_byte_len(len);
@@ -449,32 +653,26 @@ pub(crate) fn open_decoder(
         Err(err) => return Err(err.into()),
     }
     // Retry as WebM/Opus with a fresh input, preserving the cache ticket.
-    let (input, total, ticket) = reopen_input(source, cache_key, offset)?;
+    drop(ticket);
+    let (input, total, ticket) = make_input()?;
     Ok((Box::new(WebmOpusSource::open(input, total)?), ticket))
 }
 
 fn reopen_input(
     source: &AudioSource,
     cache_key: Option<String>,
-    offset: u64,
 ) -> Result<(AudioInput, Option<u64>, Option<CacheTicket>), PlayerError> {
     if let Some(path) = &source.cached_path {
-        let mut file = fs::File::open(path)?;
-        if offset > 0 {
-            file.seek(SeekFrom::Start(offset))?;
-        }
+        let file = fs::File::open(path)?;
         let len = file.metadata().ok().map(|m| m.len());
         return Ok((AudioInput::File(file), len, None));
     }
-    let mut stream = HttpStream::open(source, source.deezer_id)?;
-    if offset > 0 {
-        stream.seek(SeekFrom::Start(offset))?;
-    }
+    let stream = HttpStream::open(source, source.deezer_id)?;
     let len = stream.total_len();
     if let Some(key) = cache_key {
         let fingerprint = source.fingerprint.clone().unwrap_or_default();
         let (reader, ticket) =
-            cache::CachedReader::new_tagged(stream, cache::audio(), key, &fingerprint, offset)?;
+            cache::CachedReader::new_tagged(stream, cache::audio(), key, &fingerprint, 0)?;
         Ok((AudioInput::Caching(reader), len, Some(ticket)))
     } else {
         Ok((AudioInput::Http(stream), len, None))
@@ -549,7 +747,6 @@ fn play_inner(
         let (decoder, new_ticket) = open_decoder(
             source,
             if resume_at.is_zero() { cache_key.clone() } else { None },
-            0,
         )?;
         log::info!("decoder opened gen={gen} in {:?} label='{}'", decode_started.elapsed(), source.label);
         *inner.ticket.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? = new_ticket;
@@ -722,7 +919,7 @@ mod tests {
             .expect("resolve");
         eprintln!("resolve: {:?}", t0.elapsed());
         let t1 = Instant::now();
-        let (decoder, _) = open_decoder(&src, None, 0).expect("open_decoder");
+        let (decoder, _) = open_decoder(&src, None).expect("open_decoder");
         eprintln!("open_decoder: {:?}", t1.elapsed());
         let t2 = Instant::now();
         let tapped = AudioTap::new(decoder, crate::visualizer::Spectrum::default());
@@ -764,7 +961,7 @@ mod tests {
         let fp = src.fingerprint.clone().expect("fingerprint");
         let key = cache::audio().key(&track.uri, "best", "ytm");
 
-        let (mut decoder, ticket) = open_decoder(&src, Some(key.clone()), 0).expect("open decoder");
+        let (mut decoder, ticket) = open_decoder(&src, Some(key.clone())).expect("open decoder");
         use rodio::Source as _;
         // Pull enough audio to exceed the minimum reusable prefix.
         for _ in 0..900_000 {
@@ -853,7 +1050,7 @@ mod tests {
             via: Source::Ytm,
             label: "cached prefix".into(),
             deezer_id: None,
-            cached_path: Some(part_path),
+            cached_path: Some(part_path.clone()),
             fingerprint: Some(fp.clone()),
         };
         let (stream_tx, stream_rx) = tokio::sync::oneshot::channel();
@@ -861,10 +1058,11 @@ mod tests {
         let ticket_slot = Arc::new(Mutex::new(None));
         let pending = PendingStream {
             rx: stream_rx,
+            cached_path: part_path,
             cached_len,
             expected_fingerprint: fp,
         };
-        let (mut base, _) = open_decoder(&partial, Some(key.clone()), 0).expect("prefix decoder");
+        let (mut base, _) = open_decoder(&partial, Some(key.clone())).expect("prefix decoder");
         use rodio::Source as _;
         // The cached prefix alone must yield over a second of PCM so playback
         // starts instantly, before the live stream resolves.
@@ -878,7 +1076,7 @@ mod tests {
         }
         eprintln!("cached prefix decoded {prefix_samples} samples");
         assert!(prefix_samples > 44_100, "prefix must produce >1s of audio");
-        let (mut base, _) = open_decoder(&partial, Some(key.clone()), 0).expect("prefix decoder");
+        let (mut base, _) = open_decoder(&partial, Some(key.clone())).expect("prefix decoder");
         let mut splice = SpliceSource::new(base, pending, Some(key), ticket_slot.clone());
         let mut total = 0;
         let mut peak = 0.0f32;
@@ -894,6 +1092,184 @@ mod tests {
         assert!(total > 1_000_000, "should continue past cached prefix");
         assert!(peak > 0.001, "spliced audio should be non-silent");
         assert!(ticket_slot.lock().unwrap().is_some(), "live half cache ticket should be active");
+    }
+
+    /// Deterministic regression for encrypted Deezer FLAC cached-prefix handoff.
+    /// The container header only exists at byte 0, so probing at the cached
+    /// byte offset produced garbage/MP3 junk warnings and WebM codec errors.
+    /// Uses a loopback HTTP server serving BF_CBC_STRIPE-encrypted PCM WAV.
+    #[test]
+    fn splices_encrypted_cached_prefix_from_container_header() {
+        use std::io::{Read, Write};
+        use blowfish::Blowfish;
+        use byteorder::BigEndian;
+        use cipher::array::Array;
+        use cipher::{BlockCipherEncrypt, KeyInit};
+
+        let track_id = 2673107122u64;
+        let fp = format!("deezer:{track_id}:FLAC:true");
+        let frames = 40_000usize; // ~1.8s stereo 16-bit PCM (> 128 KB)
+        let data_len = frames * 4;
+        let mut plain = Vec::with_capacity(44 + data_len);
+        plain.extend_from_slice(b"RIFF");
+        plain.extend_from_slice(&(36 + data_len as u32).to_le_bytes());
+        plain.extend_from_slice(b"WAVEfmt ");
+        plain.extend_from_slice(&16u32.to_le_bytes());
+        plain.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        plain.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        plain.extend_from_slice(&44_100u32.to_le_bytes());
+        plain.extend_from_slice(&(44_100 * 4u32).to_le_bytes());
+        plain.extend_from_slice(&4u16.to_le_bytes());
+        plain.extend_from_slice(&16u16.to_le_bytes());
+        plain.extend_from_slice(b"data");
+        plain.extend_from_slice(&(data_len as u32).to_le_bytes());
+        for i in 0..frames {
+            let l = ((i as f32 * 0.02).sin() * 20_000.0) as i16;
+            let r = ((i as f32 * 0.031).sin() * 20_000.0) as i16;
+            plain.extend_from_slice(&l.to_le_bytes());
+            plain.extend_from_slice(&r.to_le_bytes());
+        }
+
+        // Encrypt every third 2048-byte stripe with Deezer's BF_CBC_STRIPE.
+        let mut wav = plain.clone();
+        let key = crate::http_stream::track_key(track_id);
+        for (idx, chunk) in wav
+            .chunks_mut(crate::http_stream::STRIPE)
+            .enumerate()
+        {
+            if idx % 3 != 0 || chunk.len() != crate::http_stream::STRIPE {
+                continue;
+            }
+            let mut cipher = Blowfish::<BigEndian>::new_from_slice(&key).unwrap();
+            let mut prev = crate::http_stream::CIPHER_IV;
+            for i in (0..crate::http_stream::STRIPE).step_by(8) {
+                let mut block: [u8; 8] = chunk[i..i + 8].try_into().unwrap();
+                for j in 0..8 {
+                    block[j] ^= prev[j];
+                }
+                #[allow(deprecated)]
+                cipher.encrypt_block(Array::from_mut_slice(&mut block));
+                chunk[i..i + 8].copy_from_slice(&block);
+                prev = block;
+            }
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = wav.clone();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut req = [0u8; 2048];
+                let n = stream.read(&mut req).unwrap_or(0);
+                let text = String::from_utf8_lossy(&req[..n]).to_ascii_lowercase();
+                let start = text
+                    .lines()
+                    .find_map(|l| {
+                        l.trim()
+                            .strip_prefix("range: bytes=")
+                            .and_then(|v| v.trim().trim_end_matches('-').parse::<usize>().ok())
+                    })
+                    .unwrap_or(0)
+                    .min(served.len());
+                let end = served.len();
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{}/{end}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    end.saturating_sub(1),
+                    end - start
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&served[start..end]);
+                let _ = stream.flush();
+            }
+        });
+
+        cache::audio().set_limit_mb(16);
+        let key = cache::audio().key("spotify:track:encrypted-splice-test", "best", "deezer");
+        cache::audio().remove_partial(&key);
+        let prefix_len = 132 * 1024u64; // stripe-aligned, > MIN_PARTIAL_BYTES, mid-container
+        {
+            let (mut reader, ticket) = cache::CachedReader::new_tagged(
+                std::io::Cursor::new(plain[..prefix_len as usize].to_vec()),
+                cache::audio(),
+                key.clone(),
+                &fp,
+                0,
+            )
+            .unwrap();
+            let mut buf = vec![0u8; prefix_len as usize];
+            reader.read_exact(&mut buf).unwrap();
+            if buf != plain[..prefix_len as usize] {
+                let pos = buf.iter().zip(&plain).position(|(a, b)| a != b).unwrap_or(0);
+                panic!("decrypted prefix mismatch at {pos} (stripe {}): got {:02x?} want {:02x?}", pos / crate::http_stream::STRIPE, &buf[pos..pos+16], &plain[pos..pos+16]);
+            }
+            drop(reader);
+            ticket.keep_partial(cache::audio());
+        }
+        let (part_path, got_len, got_fp) = cache::audio().partial(&key).expect("cached prefix");
+        assert_eq!(got_len, prefix_len);
+        assert_eq!(got_fp, fp);
+
+        let reference: Vec<f32> = Decoder::builder()
+            .with_data(std::io::Cursor::new(plain.clone()))
+            .with_hint("wav")
+            .build()
+            .unwrap()
+            .collect();
+        let partial = AudioSource {
+            url: String::new(),
+            headers: Vec::new(),
+            via: Source::Deezer,
+            label: "cached prefix".into(),
+            deezer_id: None,
+            cached_path: Some(part_path.clone()),
+            fingerprint: Some(fp.clone()),
+        };
+        use rodio::Source as _;
+        let (prefix_decoder, _) = open_decoder(&partial, None).expect("prefix decoder");
+        let prefix_samples: Vec<f32> = prefix_decoder.collect();
+        assert!(prefix_samples.len() > 44_100, "prefix must hold >1s of PCM");
+        assert_eq!(
+            &prefix_samples[..],
+            &reference[..prefix_samples.len()],
+            "decrypted prefix does not match full stream"
+        );
+
+        let src = AudioSource {
+            url: format!("http://{addr}/audio"),
+            headers: Vec::new(),
+            via: Source::Deezer,
+            label: "Deezer full track via test (FLAC)".into(),
+            deezer_id: Some(track_id),
+            cached_path: None,
+            fingerprint: Some(fp.clone()),
+        };
+        let (stream_tx, stream_rx) = tokio::sync::oneshot::channel();
+        let _ = stream_tx.send(src);
+        let ticket_slot = Arc::new(Mutex::new(None));
+        let pending = PendingStream {
+            rx: stream_rx,
+            cached_path: part_path,
+            cached_len: prefix_len,
+            expected_fingerprint: fp,
+        };
+        let (base, _) = open_decoder(&partial, None).expect("prefix decoder");
+        let mut splice = SpliceSource::new(base, pending, Some(key.clone()), ticket_slot.clone());
+        let spliced: Vec<f32> = splice.by_ref().collect();
+        assert_eq!(spliced.len(), reference.len(), "handoff changed sample count");
+        let mismatch = spliced
+            .iter()
+            .zip(&reference)
+            .position(|(a, b)| a != b)
+            .unwrap_or(spliced.len());
+        assert_eq!(mismatch, spliced.len(), "sample mismatch at {mismatch}");
+        let ticket = ticket_slot.lock().unwrap().take().expect("live cache ticket");
+        ticket.keep_partial(cache::audio());
+        let (part, len, _) = cache::audio().partial(&key).expect("appended full prefix");
+        assert_eq!(len, plain.len() as u64);
+        assert_eq!(fs::read(part).unwrap(), plain, "appended cache differs from stream");
+        cache::audio().remove_partial(&key);
+        drop(server);
     }
 
     #[test]
@@ -1128,7 +1504,7 @@ mod tests {
             info["acodec"].as_str().unwrap_or("?"),
             info["abr"].as_f64().unwrap_or(0.0)
         );
-        let (mut playable, _) = open_decoder(&source, None, 0).expect("valid low-quality YTM audio");
+        let (mut playable, _) = open_decoder(&source, None).expect("valid low-quality YTM audio");
         let samples: Vec<f32> = playable.by_ref().take(48000 * 2).collect();
         let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         eprintln!("decoded {} samples, peak={peak}", samples.len());

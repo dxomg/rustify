@@ -886,7 +886,7 @@ mod live_tests {
                     &cfg.audio_quality.to_string(),
                     &cfg.source.to_string(),
                 );
-                let (mut d, _) = crate::player::open_decoder(&src, Some(cache_key), 0)
+                let (mut d, _) = crate::player::open_decoder(&src, Some(cache_key))
                     .map_err(|e| e.to_string())?;
                     let samples: Vec<f32> = d.by_ref().take(4800).collect();
                     Ok::<_, String>(samples.len())
@@ -928,7 +928,7 @@ mod live_tests {
                 eprintln!("{quality}: {} -> {}", src.label, &src.url[..src.url.len().min(90)]);
                 tokio::task::spawn_blocking(move || {
                     use rodio::Source;
-                    let (mut decoder, _) = crate::player::open_decoder(&src, None, 0)
+                    let (mut decoder, _) = crate::player::open_decoder(&src, None)
                         .expect("open proxied stream");
                     let samples: Vec<f32> = decoder.by_ref().take(4800).collect();
                     assert!(samples.len() >= 100, "should decode samples through the proxy");

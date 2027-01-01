@@ -44,8 +44,8 @@ pub fn set_headroom_mb(mb: u64) {
 /// 0, 3, 6, …) is encrypted with Blowfish-CBC, no padding, fixed IV.
 /// The per-track key is derived from MD5(track_id) XOR the master key.
 const DEEZER_MASTER_KEY: &[u8; 16] = b"g4el58wc0zvf9na1";
-const CIPHER_IV: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
-const STRIPE: usize = 2048;
+pub(crate) const CIPHER_IV: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+pub(crate) const STRIPE: usize = 2048;
 
 fn http_client() -> &'static reqwest::blocking::Client {
     static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
@@ -90,7 +90,7 @@ fn build_headers(source: &AudioSource) -> HeaderMap {
 }
 
 /// Derive the per-track Blowfish key from a Deezer track ID.
-fn track_key(track_id: u64) -> [u8; 16] {
+pub(crate) fn track_key(track_id: u64) -> [u8; 16] {
     let hash = Md5::digest(track_id.to_string().as_bytes());
     let hex_str = hex::encode(hash);
     let hex_bytes = hex_str.as_bytes();
@@ -333,6 +333,18 @@ impl HttpStream {
     /// Open an HTTP audio stream. If `deezer_track_id` is `Some`, the stream
     /// is BF_CBC_STRIPE encrypted and is decrypted transparently.
     pub fn open(source: &AudioSource, deezer_track_id: Option<u64>) -> Result<Self, PlayerError> {
+        Self::open_from(source, deezer_track_id, 0)
+    }
+
+    /// Open an HTTP audio stream positioned at `start`. Used when continuing a
+    /// cached prefix so the already-downloaded bytes are never fetched again.
+    /// For encrypted Deezer streams `connect` rounds down to a stripe boundary,
+    /// keeping the Blowfish CBC chains intact.
+    pub fn open_from(
+        source: &AudioSource,
+        deezer_track_id: Option<u64>,
+        start: u64,
+    ) -> Result<Self, PlayerError> {
         let net = Arc::new(Mutex::new(Net {
             client: http_client(),
             url: source.url.clone(),
@@ -356,13 +368,15 @@ impl HttpStream {
         {
             let mut n = net.lock().unwrap();
             let mut b = buf.lock().unwrap();
-            n.connect(0, &mut b)?;
+            n.connect(start, &mut b)?;
         }
 
         // Peek the first (decrypted) bytes to skip ID3v2 tags that confuse
         // Symphonia's metadata parser (Deezer previews use a zero-size ID3v2.4)
         // and to reject proxies that return an HTML/JSON error body with HTTP 200.
-        {
+        // When resuming a cached prefix the caller already owns the container
+        // header, so only sniff at byte 0.
+        if start == 0 {
             let mut b = buf.lock().unwrap();
             let mut n = net.lock().unwrap();
             let mut head = [0u8; 12];

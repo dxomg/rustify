@@ -33,7 +33,17 @@ impl Log for FileLogger {
         }
         // Symphonia's MP3 demuxer emits hundreds of "skipping junk" warnings
         // when probing a truncated/non-MP3 stream; they drown out the timeline.
-        if record.target().contains("symphonia-bundle-mp3") {
+        // Crate targets use underscores (`symphonia_bundle_mp3::demuxer`), while
+        // file paths use hyphens, so filter both plus the noisy message texts.
+        let target = record.target();
+        if target.contains("symphonia_bundle_mp3") || target.contains("symphonia-bundle-mp3") {
+            return;
+        }
+        let msg = record.args().to_string();
+        if msg.contains("skipping junk")
+            || msg.contains("invalid mpeg audio header")
+            || msg.contains("estimating duration from bitrate")
+        {
             return;
         }
         let now = SystemTime::now()

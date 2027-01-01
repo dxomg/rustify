@@ -1286,11 +1286,12 @@ impl App {
                 via: self.cfg.source,
                 label: "cached prefix".to_string(),
                 deezer_id: None,
-                cached_path: Some(path),
+                cached_path: Some(path.clone()),
                 fingerprint: Some(fingerprint.clone()),
             };
             let pending = crate::player::PendingStream {
                 rx: stream_rx,
+                cached_path: path,
                 cached_len,
                 expected_fingerprint: fingerprint,
             };
