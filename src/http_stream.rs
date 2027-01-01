@@ -22,13 +22,15 @@ use reqwest::header::{
 
 use crate::{player::PlayerError, sources::AudioSource};
 
-const READ_CHUNK: usize = 64 * 1024;
+/// Smaller chunks keep the network mutex responsive to decoder reads while
+/// background prefetch is filling headroom (important for slow proxies).
+const READ_CHUNK: usize = 16 * 1024;
 /// Upper bound on the in-memory sliding window for backward seeks.
 const MAX_BUFFER: u64 = 64 * 1024 * 1024;
 /// Default read-ahead headroom (MB) prefetched by the background thread.
 const DEFAULT_HEADROOM_MB: u64 = 16;
 /// Minimum audio bytes buffered before playback begins (avoids start stutter).
-const START_BUFFER: u64 = 256 * 1024;
+const START_BUFFER: u64 = 16 * 1024;
 static HEADROOM_BYTES: AtomicU64 = AtomicU64::new(DEFAULT_HEADROOM_MB * 1024 * 1024);
 
 /// Configure how many MB of audio ahead of the playhead to keep buffered.
@@ -53,6 +55,19 @@ fn http_client() -> &'static reqwest::blocking::Client {
             .build()
             .expect("failed to build HTTP client")
     })
+}
+
+/// Warm the blocking HTTP client's connection pool for a known proxy host so
+/// the first audio stream of a session doesn't pay a fresh TLS handshake.
+pub fn preconnect(url: &str) {
+    let url = url.to_string();
+    std::thread::spawn(move || {
+        let _ = http_client()
+            .get(&url)
+            .header(ACCEPT_ENCODING, HeaderValue::from_static("identity"))
+            .timeout(Duration::from_secs(6))
+            .send();
+    });
 }
 
 fn build_headers(source: &AudioSource) -> HeaderMap {
@@ -300,6 +315,19 @@ pub struct HttpStream {
     prefetch: Option<JoinHandle<()>>,
 }
 
+/// Check the leading bytes for a known audio/container signature. Used to
+/// catch proxies that answer HTTP 200 with an HTML/JSON error body, which
+/// otherwise surfaces as an opaque "format of the data has not been recognized".
+fn looks_like_audio(head: &[u8]) -> bool {
+    head.len() >= 4
+        && (head.starts_with(b"\x1a\x45\xdf\xa3") // EBML (WebM/Matroska)
+            || head.starts_with(b"ID3")
+            || head.starts_with(b"fLaC")
+            || head.starts_with(b"OggS")
+            || (head[0] == 0xff && head[1] & 0xe0 == 0xe0) // MP3 / ADTS AAC
+            || (head.len() >= 8 && &head[4..8] == b"ftyp")) // MP4 / M4A
+}
+
 impl HttpStream {
     /// Open an HTTP audio stream. If `deezer_track_id` is `Some`, the stream
     /// is BF_CBC_STRIPE encrypted and is decrypted transparently.
@@ -330,29 +358,47 @@ impl HttpStream {
         }
 
         // Peek the first (decrypted) bytes to skip ID3v2 tags that confuse
-        // Symphonia's metadata parser (Deezer previews use a zero-size ID3v2.4).
+        // Symphonia's metadata parser (Deezer previews use a zero-size ID3v2.4)
+        // and to reject proxies that return an HTML/JSON error body with HTTP 200.
         {
             let mut b = buf.lock().unwrap();
             let mut n = net.lock().unwrap();
-            let mut head = [0u8; 10];
-            while b.readable_end().saturating_sub(b.pos.saturating_sub(b.base)) < 10 {
+            let mut head = [0u8; 12];
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_millis(150 * attempt as u64));
+                    n.connect(0, &mut b)?;
+                }
+                while b.readable_end().saturating_sub(b.pos.saturating_sub(b.base)) < 12 {
+                    b.decrypt_new();
+                    if !n.read_chunk(&mut b)? {
+                        break;
+                    }
+                }
                 b.decrypt_new();
-                if !n.read_chunk(&mut b)? {
+                let readable = b.readable_end() as usize;
+                let offset = (b.pos - b.base) as usize;
+                let count = 12.min(readable.saturating_sub(offset));
+                head[..count].copy_from_slice(&b.buf[offset..offset + count]);
+                // Encrypted Deezer stripes start with ciphertext, so only check
+                // magic on plain streams.
+                if deezer_track_id.is_some() || looks_like_audio(&head[..count]) {
                     break;
                 }
+                if attempt == 2 {
+                    let snippet = String::from_utf8_lossy(&head[..count]);
+                    log::warn!("non-audio stream from {}: {:?}", source.label, snippet);
+                    return Err(PlayerError::NotAudio(source.label.clone()));
+                }
             }
-            b.decrypt_new();
-            let readable = b.readable_end() as usize;
-            let offset = (b.pos - b.base) as usize;
-            let count = 10.min(readable.saturating_sub(offset));
-            head[..count].copy_from_slice(&b.buf[offset..offset + count]);
-            if count == 10 && &head[0..3] == b"ID3" {
+            if head[0..3] == *b"ID3" {
                 let size = ((head[6] as u64 & 0x7f) << 21)
                     | ((head[7] as u64 & 0x7f) << 14)
                     | ((head[8] as u64 & 0x7f) << 7)
                     | (head[9] as u64 & 0x7f);
                 let skip_to = 10 + size + if head[5] & 0x10 != 0 { 10 } else { 0 };
-                if skip_to >= b.base && skip_to <= b.base + readable as u64 {
+                let readable = b.readable_end() as u64;
+                if skip_to >= b.base && skip_to <= b.base + readable {
                     b.pos = skip_to;
                 }
             }
@@ -408,7 +454,7 @@ impl HttpStream {
                 .load(Ordering::Relaxed)
                 .max(START_BUFFER / 2),
         );
-        let deadline = Instant::now() + Duration::from_millis(2500);
+        let deadline = Instant::now() + Duration::from_millis(600);
         let mut b = buf.lock().unwrap();
         while !b.eof && b.buffered_ahead() < target && Instant::now() < deadline {
             let (guard, _) = cv.wait_timeout(b, Duration::from_millis(100)).unwrap();

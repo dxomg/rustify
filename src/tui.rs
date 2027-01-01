@@ -60,6 +60,7 @@ enum Msg {
     OpError(String),
     Media(MediaCommand),
     Audio(AudioSource, TrackInfo, Option<String>, u64, Option<crate::player::PendingStream>),
+    AudioReady(u64),
     Lyrics(Option<Lyrics>, u64),
     ResolveError(String, u64),
     Error(String),
@@ -453,6 +454,11 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         let yt = crate::yt_proxy::warm_up(&warm_http).await;
         let dz = crate::deezer_proxy::warm_up(&warm_http).await;
         log::info!("discovered {yt} YouTube and {dz} Deezer public proxy instances");
+        // Pre-warm keep-alive TLS connections for proxies that worked in a
+        // previous session, so the first track after launch connects faster.
+        for host in crate::yt_proxy::known_good_hosts().into_iter().take(2) {
+            crate::http_stream::preconnect(&host);
+        }
     });
 
     while let Some(msg) = rx.recv().await {
@@ -1984,6 +1990,7 @@ impl App {
                 | Msg::OpError(_)
                 | Msg::Media(_)
                 | Msg::Audio(_, _, _, _, _)
+                | Msg::AudioReady(_)
                 | Msg::Lyrics(_, _)
                 | Msg::ResolveError(_, _)
         ) {
@@ -2154,8 +2161,24 @@ impl App {
                     .unwrap_or_default()
                     .as_secs());
                 self.audio_label = audio.label.clone();
-                self.status = format!("Playing {} — {} ({:?})", track.name, audio.label, audio.via);
-                self.player.play(audio, cache_key, pending);
+                self.status = format!("Buffering {}…", track.name);
+                let ready_tx = tx.clone();
+                let on_ready = Box::new(move || {
+                    let _ = ready_tx.send(Msg::AudioReady(req_id));
+                });
+                self.player.play(audio, cache_key, pending, Some(on_ready));
+            }
+            Msg::AudioReady(req_id) => {
+                if req_id != self.play_request_id {
+                    return;
+                }
+                self.resolving = false;
+                if let Some(track) = &self.now_playing {
+                    self.status = format!(
+                        "Playing {} — {} ({:?})",
+                        track.name, self.audio_label, self.cfg.source
+                    );
+                }
             }
             Msg::Lyrics(lyrics, req_id) => {
                 if req_id != self.play_request_id {

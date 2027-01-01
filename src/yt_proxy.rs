@@ -589,6 +589,11 @@ async fn verify(client: &reqwest::Client, url: &str, base: &str) -> bool {
     res.bytes().await.map(|b| !b.is_empty()).unwrap_or(false)
 }
 
+/// Recently working proxy bases (persisted across restarts).
+pub fn known_good_hosts() -> Vec<String> {
+    registry().read().unwrap().good.iter().map(|b| b.clone()).collect()
+}
+
 /// Eagerly discover public proxy instances in the background at startup.
 pub async fn warm_up(client: &reqwest::Client) -> usize {
     spawn_discovery(client);
@@ -678,7 +683,15 @@ async fn try_instances(
             failures.push(format!("{}(formats)", inst.base));
             continue;
         };
-        if !verify(client, &chosen.url, &inst.base).await {
+        // Trust recently working instances (fast path); verify untested ones
+        // with a short range GET to avoid handing a dead URL to the player.
+        let trusted = registry()
+            .read()
+            .unwrap()
+            .good
+            .iter()
+            .any(|g| g == &inst.base);
+        if !trusted && !verify(client, &chosen.url, &inst.base).await {
             failures.push(format!("{}(stream)", inst.base));
             continue;
         }

@@ -10,8 +10,10 @@ use rodio::{source::SeekError, Source};
 
 /// Seconds of decoded PCM buffered ahead of the audio callback.
 const BUFFER_SECONDS: usize = 3;
-/// Seconds of decoded PCM ready before playback starts.
-const PREROLL_SECONDS: usize = 1;
+/// Fraction of a second of decoded PCM ready before playback starts.
+/// The background worker keeps filling to `BUFFER_SECONDS` during playback, so
+/// only a small preroll is needed to avoid blocking the first audio callback.
+const PREROLL_SECONDS: f32 = 0.25;
 const BATCH_SAMPLES: usize = 4096;
 
 struct State {
@@ -43,7 +45,9 @@ impl PcmSource {
         let total_duration = decoder.total_duration();
         let frame_rate = (channels as usize * sample_rate as usize).max(1);
         let capacity = (frame_rate * BUFFER_SECONDS).max(BATCH_SAMPLES * 4);
-        let preroll = (frame_rate * PREROLL_SECONDS).min(capacity / 2).max(BATCH_SAMPLES);
+        let preroll = ((frame_rate as f32 * PREROLL_SECONDS) as usize)
+            .min(capacity / 2)
+            .max(BATCH_SAMPLES);
         let state = Arc::new((
             Mutex::new(State {
                 samples: VecDeque::with_capacity(capacity),

@@ -28,6 +28,8 @@ pub enum PlayerError {
     Io(#[from] std::io::Error),
     #[error("{0} returned HTTP {1}")]
     Status(String, u16),
+    #[error("{0} returned non-audio data (proxy may have returned an error page or an expired stream URL)")]
+    NotAudio(String),
     #[error("403 Forbidden from {0} (stream URL may be expired or blocked); press `r` to switch source, or for YouTube add cookies to yt-dlp's config")]
     Forbidden(String),
     #[error("audio decode/playback failed: {0}")]
@@ -170,6 +172,7 @@ impl AudioPlayer {
         source: AudioSource,
         cache_key: Option<String>,
         pending: Option<PendingStream>,
+        on_ready: Option<Box<dyn FnOnce() + Send>>,
     ) {
         let gen = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.inner.done.store(false, Ordering::SeqCst);
@@ -179,7 +182,7 @@ impl AudioPlayer {
         }
         let inner = self.inner.clone();
         std::thread::spawn(move || {
-            if let Err(err) = play_inner(&inner, &source, cache_key, gen, pending) {
+            if let Err(err) = play_inner(&inner, &source, cache_key, gen, pending, on_ready) {
                 if inner.generation.load(Ordering::SeqCst) == gen {
                     if let Ok(mut e) = inner.error.lock() {
                         *e = Some(err.to_string());
@@ -377,11 +380,33 @@ pub(crate) fn open_decoder(
     cache_key: Option<String>,
     offset: u64,
 ) -> Result<(Box<dyn Source<Item = f32> + Send>, Option<CacheTicket>), PlayerError> {
-    let (input, total, ticket) = reopen_input(source, cache_key, offset)?;
+    let (mut input, total, ticket) = reopen_input(source, cache_key.clone(), offset)?;
 
-    let is_webm = source.label.contains("(webm)");
+    // Sniff container bytes on fresh streams instead of trusting the proxy's
+    // `label`/`container` string. When resuming at `offset > 0`, the byte at
+    // that position is mid-stream, so use the format fingerprint instead.
+    let is_webm = if offset > 0 {
+        source.label.contains("(webm)")
+            || source.fingerprint.as_deref().is_some_and(|f| f.contains("webm"))
+    } else {
+        let mut magic = [0u8; 12];
+        let _ = input.read(&mut magic);
+        let _ = input.seek(SeekFrom::Start(offset));
+        magic.starts_with(b"\x1a\x45\xdf\xa3")
+    };
     if is_webm {
-        return Ok((Box::new(WebmOpusSource::open(input, total)?), ticket));
+        match WebmOpusSource::open(input, total) {
+            Ok(decoder) => return Ok((Box::new(decoder), ticket)),
+            Err(err) => {
+                log::warn!("WebM/Opus decoder failed ({err}); retrying Symphonia");
+            }
+        }
+        let (input, total, ticket) = reopen_input(source, None, 0)?;
+        let mut builder = Decoder::builder().with_data(input);
+        if let Some(len) = total {
+            builder = builder.with_byte_len(len);
+        }
+        return Ok((Box::new(builder.build()?), ticket));
     }
     let mut builder = Decoder::builder().with_data(input);
     if let Some(len) = total {
@@ -403,8 +428,8 @@ pub(crate) fn open_decoder(
         Err(rodio::decoder::DecoderError::UnrecognizedFormat) => {}
         Err(err) => return Err(err.into()),
     }
-    // Retry as WebM/Opus with a fresh input.
-    let (input, total, ticket) = reopen_input(source, None, 0)?;
+    // Retry as WebM/Opus with a fresh input, preserving the cache ticket.
+    let (input, total, ticket) = reopen_input(source, cache_key, offset)?;
     Ok((Box::new(WebmOpusSource::open(input, total)?), ticket))
 }
 
@@ -475,6 +500,7 @@ fn play_inner(
     cache_key: Option<String>,
     gen: u64,
     mut pending: Option<PendingStream>,
+    mut on_ready: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<(), PlayerError> {
     let current = || inner.generation.load(Ordering::SeqCst) == gen;
     if !current() {
@@ -533,6 +559,9 @@ fn play_inner(
         }
         *inner.player.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? =
             Some((gen, player));
+        if let Some(cb) = on_ready.take() {
+            cb();
+        }
 
         let recovery_pos = loop {
             if !current() {
@@ -600,6 +629,48 @@ fn play_inner(
 mod tests {
     use super::*;
     use crate::config::Source;
+
+    #[test]
+    #[ignore = "requires network access to public YouTube proxies"]
+    fn cold_start_ytm_timing() {
+        use crate::config::{AudioQuality, Config};
+        use std::time::Instant;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cfg = Config {
+            source: Source::Ytm,
+            audio_quality: AudioQuality::Best,
+            ..Default::default()
+        };
+        let track = crate::spotify::TrackInfo {
+            uri: "spotify:track:cold-start-timing".into(),
+            name: "Around the World".into(),
+            artists: vec!["Daft Punk".into()],
+            artist_uris: Vec::new(),
+            album: "Homework".into(),
+            album_uri: None,
+            cover_url: None,
+            isrc: None,
+            duration_ms: 430_000,
+        };
+        let t0 = Instant::now();
+        let src = rt
+            .block_on(crate::sources::resolve(&reqwest::Client::new(), &track, Source::Ytm, &cfg))
+            .expect("resolve");
+        eprintln!("resolve: {:?}", t0.elapsed());
+        let t1 = Instant::now();
+        let (decoder, _) = open_decoder(&src, None, 0).expect("open_decoder");
+        eprintln!("open_decoder: {:?}", t1.elapsed());
+        let t2 = Instant::now();
+        let tapped = AudioTap::new(decoder, crate::visualizer::Spectrum::default());
+        let pcm = PcmSource::spawn(Box::new(tapped));
+        eprintln!("pcm_preroll: {:?}, total: {:?}", t2.elapsed(), t0.elapsed());
+        let mut pcm = pcm;
+        let t3 = Instant::now();
+        let first = pcm.next();
+        eprintln!("first_sample: {:?} ({}), total: {:?}", t3.elapsed(), first.is_some(), t0.elapsed());
+        assert!(first.is_some());
+    }
 
     #[test]
     #[ignore = "requires network access to public YouTube proxies"]
