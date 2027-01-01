@@ -1980,6 +1980,10 @@ impl App {
                 };
                 self.settings.text_edit = Some((field, field.get(&self.cfg)));
             }
+            settings_ui::SettingsTab::Audio if idx == 7 => {
+                let field = TextField::StreamHeadroom;
+                self.settings.text_edit = Some((field, field.get(&self.cfg)));
+            }
             settings_ui::SettingsTab::Audio if idx == 4 || idx == 5 => {
                 let field = if idx == 4 { TextField::DzmediaUrl } else { TextField::YtdlpFormat };
                 self.settings.text_edit = Some((field, field.get(&self.cfg)));

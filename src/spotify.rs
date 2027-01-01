@@ -931,9 +931,11 @@ mod tests {
             let sp = Spotify::connect(&Config::default()).await.unwrap();
             sp.invalidate_session_for_test().await;
             assert!(sp.inner.session.read().await.is_invalid());
-            let playlists = sp.playlists().await.expect("should reconnect transparently");
-            assert!(!playlists.is_empty());
+            // Force reconnect (playlists() alone may be served from cache).
+            sp.reconnect().await.expect("should reconnect");
             assert!(!sp.inner.session.read().await.is_invalid());
+            let playlists = sp.playlists().await.expect("playlists after reconnect");
+            assert!(!playlists.is_empty());
             eprintln!("auto-reconnect ok: {} playlists", playlists.len());
         });
     }

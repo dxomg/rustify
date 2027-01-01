@@ -1,6 +1,10 @@
 use std::{
     io::{self, Read, Seek, SeekFrom},
-    sync::OnceLock,
+    sync::{
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread::JoinHandle,
     time::Duration,
 };
 
@@ -19,8 +23,17 @@ use reqwest::header::{
 use crate::{player::PlayerError, sources::AudioSource};
 
 const READ_CHUNK: usize = 64 * 1024;
-/// Keep at most ~8 MB of already-read audio for backward seeks.
-const MAX_BUFFER: u64 = 8 * 1024 * 1024;
+/// Upper bound on the in-memory sliding window for backward seeks.
+const MAX_BUFFER: u64 = 64 * 1024 * 1024;
+/// Default read-ahead headroom (MB) prefetched by the background thread.
+const DEFAULT_HEADROOM_MB: u64 = 16;
+static HEADROOM_BYTES: AtomicU64 = AtomicU64::new(DEFAULT_HEADROOM_MB * 1024 * 1024);
+
+/// Configure how many MB of audio ahead of the playhead to keep buffered.
+/// `0` disables background prefetching.
+pub fn set_headroom_mb(mb: u64) {
+    HEADROOM_BYTES.store(mb.clamp(0, 256) * 1024 * 1024, Ordering::Relaxed);
+}
 
 /// Deezer's Blowfish master key. Full-track streams use BF_CBC_STRIPE:
 /// the stream is split into 2048-byte stripes; every 3rd stripe (indices
@@ -97,184 +110,39 @@ fn decrypt_stripe(key: &[u8; 16], block_index: u64, data: &mut [u8]) {
     }
 }
 
-/// A `Read + Seek` adapter over an HTTP audio stream, with transparent
-/// BF_CBC_STRIPE decryption for encrypted Deezer full-track URLs.
-///
-/// Downloads only what the decoder asks for, resumes dropped connections via
-/// HTTP Range requests, and serves backward seeks from a bounded in-memory
-/// buffer. For encrypted streams, `base` and every Range request are always
-/// aligned to 2048-byte stripe boundaries, and a stripe is only decrypted
-/// once all of its bytes have arrived.
-pub struct HttpStream {
+/// Network/connection half of the stream (may block on socket reads).
+struct Net {
     client: &'static reqwest::blocking::Client,
     url: String,
     label: String,
     headers: HeaderMap,
     response: Option<reqwest::blocking::Response>,
+    skip: u64,
+}
+
+/// In-memory buffer half of the stream (never held during network I/O by the
+/// prefetch thread, so playback can always read already-buffered audio).
+struct Buf {
     buf: Vec<u8>,
-    /// Absolute file offset of `buf[0]`. For encrypted streams this is
-    /// always a multiple of STRIPE.
+    /// Absolute file offset of `buf[0]`. For encrypted streams always stripe-aligned.
     base: u64,
     /// Absolute file offset of the next byte to return to the caller.
     pos: u64,
-    /// Bytes to discard from the HTTP response before appending to `buf`.
-    skip: u64,
     total: Option<u64>,
     eof: bool,
-    /// Per-track Blowfish key, when this stream is BF_CBC_STRIPE encrypted.
     bf_key: Option<[u8; 16]>,
-    /// First stripe index (relative to file start) that has not yet been
-    /// decrypted / marked readable.
     next_stripe: u64,
+    stopped: bool,
 }
 
-impl HttpStream {
-    /// Open an HTTP audio stream. If `deezer_track_id` is `Some`, the stream
-    /// is BF_CBC_STRIPE encrypted and is decrypted transparently.
-    pub fn open(source: &AudioSource, deezer_track_id: Option<u64>) -> Result<Self, PlayerError> {
-        let mut stream = Self {
-            client: http_client(),
-            url: source.url.clone(),
-            label: source.label.clone(),
-            headers: build_headers(source),
-            response: None,
-            buf: Vec::new(),
-            base: 0,
-            pos: 0,
-            skip: 0,
-            total: None,
-            eof: false,
-            bf_key: deezer_track_id.map(track_key),
-            next_stripe: 0,
-        };
-        stream.connect(0)?;
-
-        // Peek the first (decrypted) bytes to skip ID3v2 tags that confuse
-        // Symphonia's metadata parser (Deezer previews use a zero-size
-        // ID3v2.4 header; encrypted full tracks start directly with frames).
-        let mut head = [0u8; 10];
-        if let Ok(n) = stream.read(&mut head) {
-            if n == 10 && &head[0..3] == b"ID3" {
-                let size = ((head[6] as u64 & 0x7f) << 21)
-                    | ((head[7] as u64 & 0x7f) << 14)
-                    | ((head[8] as u64 & 0x7f) << 7)
-                    | (head[9] as u64 & 0x7f);
-                let offset = 10 + size + if head[5] & 0x10 != 0 { 10 } else { 0 };
-                stream.seek(SeekFrom::Start(offset))?;
-            } else {
-                stream.seek(SeekFrom::Start(0))?;
-            }
-        }
-        Ok(stream)
-    }
-
-    pub fn total_len(&self) -> Option<u64> {
-        self.total
-    }
-
-    /// Establish a connection delivering bytes from `aligned` (computed from
-    /// `start`), and keep the logical read position at `start`. For encrypted
-    /// streams `aligned` is rounded down to a stripe boundary so that every
-    /// stripe is decrypted from its first byte, including after a seek or
-    /// connection resume.
-    fn connect(&mut self, start: u64) -> Result<(), PlayerError> {
-        let enc = self.bf_key.is_some();
-        let aligned = if enc {
-            start / STRIPE as u64 * STRIPE as u64
-        } else {
-            start
-        };
-        let mut headers = self.headers.clone();
-        if aligned > 0 {
-            headers.insert(
-                RANGE,
-                HeaderValue::from_str(&format!("bytes={aligned}-"))
-                    .map_err(|_| PlayerError::Sink("invalid range header".into()))?,
-            );
-        }
-        let res = self.client.get(&self.url).headers(headers).send()?;
-        let status = res.status();
-        if status.as_u16() == 403 {
-            return Err(PlayerError::Forbidden(self.label.clone()));
-        }
-        if !(status.is_success() || status.as_u16() == 206) {
-            return Err(PlayerError::Status(self.label.clone(), status.as_u16()));
-        }
-        if let Some(cr) = res.headers().get(CONTENT_RANGE) {
-            if let Some(total) = cr.to_str().ok().and_then(|s| s.rsplit('/').next()) {
-                self.total = total.parse().ok();
-            }
-        } else if let Some(cl) = res.headers().get(CONTENT_LENGTH) {
-            self.total = cl.to_str().ok().and_then(|s| s.parse().ok());
-        }
-        let is_partial = status.as_u16() == 206;
-        // In both cases `buf[0]` will correspond to file offset `aligned`:
-        // a 206 response begins at `aligned` (skip 0), while a 200 response
-        // begins at 0 and we discard `aligned` bytes from it.
-        self.base = aligned;
-        self.skip = if is_partial { 0 } else { aligned };
-        self.buf.clear();
-        self.pos = start;
-        self.eof = false;
-        self.next_stripe = aligned / STRIPE as u64;
-        self.response = Some(res);
-        Ok(())
-    }
-
-    /// Append a chunk of the HTTP response to `buf`. Returns `true` if any
-    /// bytes were appended, `false` on true EOF.
-    fn read_new(&mut self) -> io::Result<bool> {
-        let mut chunk = [0u8; READ_CHUNK];
-        for _ in 0..3 {
-            let Some(res) = self.response.as_mut() else {
-                self.connect(self.base + self.buf.len() as u64)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                continue;
-            };
-            match res.read(&mut chunk) {
-                Ok(0) => {
-                    let downloaded = self.base + self.buf.len() as u64 + self.skip;
-                    if self.total.is_some_and(|t| downloaded < t) {
-                        // Connection ended early; resume via Range.
-                        self.connect(downloaded)
-                            .map_err(|e| io::Error::other(e.to_string()))?;
-                        continue;
-                    }
-                    self.eof = true;
-                    return Ok(false);
-                }
-                Ok(n) => {
-                    if self.skip > 0 {
-                        let skipped = (self.skip as usize).min(n);
-                        self.skip -= skipped as u64;
-                        if skipped == n {
-                            continue;
-                        }
-                        self.buf.extend_from_slice(&chunk[skipped..n]);
-                    } else {
-                        self.buf.extend_from_slice(&chunk[..n]);
-                    }
-                    return Ok(true);
-                }
-                Err(e) => {
-                    log::warn!("audio stream read error ({e}); resuming via Range");
-                    let downloaded = self.base + self.buf.len() as u64 + self.skip;
-                    self.connect(downloaded)
-                        .map_err(|err| io::Error::other(err.to_string()))?;
-                }
-            }
-        }
-        Err(io::Error::other("audio stream repeatedly interrupted"))
+impl Buf {
+    fn buffered_ahead(&self) -> u64 {
+        (self.base + self.buf.len() as u64).saturating_sub(self.pos)
     }
 
     /// Decrypt all complete encrypted stripes that are fully buffered.
-    /// A partial stripe is left untouched until the rest of it arrives, so
-    /// the CBC chain and stripe alignment are never broken.
     fn decrypt_new(&mut self) {
-        if self.bf_key.is_none() {
-            return;
-        }
-        let key = self.bf_key.unwrap();
+        let Some(key) = self.bf_key else { return };
         loop {
             let abs_idx = self.next_stripe;
             let stripe_start = abs_idx * STRIPE as u64;
@@ -298,8 +166,7 @@ impl HttpStream {
         }
     }
 
-    /// Number of bytes in `buf` that are safe to serve: only decrypted
-    /// stripes (plus final unencrypted tail at EOF) for encrypted streams.
+    /// Bytes safe to serve: only decrypted stripes (plus final tail at EOF).
     fn readable_end(&self) -> u64 {
         if self.bf_key.is_none() || self.eof {
             self.buf.len() as u64
@@ -312,10 +179,10 @@ impl HttpStream {
     }
 
     fn trim(&mut self) {
-        if self.buf.len() as u64 > MAX_BUFFER && self.pos > self.base + MAX_BUFFER / 2 {
-            let mut drop = (self.pos - self.base - MAX_BUFFER / 2) as usize;
+        let limit = MAX_BUFFER.max(HEADROOM_BYTES.load(Ordering::Relaxed) + 8 * 1024 * 1024);
+        if self.buf.len() as u64 > limit && self.pos > self.base + limit / 2 {
+            let mut drop = (self.pos - self.base - limit / 2) as usize;
             if self.bf_key.is_some() {
-                // Keep `base` stripe-aligned.
                 drop = drop / STRIPE * STRIPE;
             }
             if drop > 0 {
@@ -326,47 +193,273 @@ impl HttpStream {
     }
 }
 
+impl Net {
+    /// Establish a connection delivering bytes from `aligned` while keeping
+    /// logical read position at `start`. For encrypted streams `aligned` is
+    /// rounded down to a stripe boundary so CBC chains are never broken.
+    fn connect(&mut self, start: u64, b: &mut Buf) -> Result<(), PlayerError> {
+        let enc = b.bf_key.is_some();
+        let aligned = if enc { start / STRIPE as u64 * STRIPE as u64 } else { start };
+        let mut headers = self.headers.clone();
+        if aligned > 0 {
+            headers.insert(
+                RANGE,
+                HeaderValue::from_str(&format!("bytes={aligned}-"))
+                    .map_err(|_| PlayerError::Sink("invalid range header".into()))?,
+            );
+        }
+        let res = self.client.get(&self.url).headers(headers).send()?;
+        let status = res.status();
+        if status.as_u16() == 403 {
+            return Err(PlayerError::Forbidden(self.label.clone()));
+        }
+        if !(status.is_success() || status.as_u16() == 206) {
+            return Err(PlayerError::Status(self.label.clone(), status.as_u16()));
+        }
+        if let Some(cr) = res.headers().get(CONTENT_RANGE) {
+            if let Some(total) = cr.to_str().ok().and_then(|s| s.rsplit('/').next()) {
+                b.total = total.parse().ok();
+            }
+        } else if let Some(cl) = res.headers().get(CONTENT_LENGTH) {
+            b.total = cl.to_str().ok().and_then(|s| s.parse().ok());
+        }
+        let is_partial = status.as_u16() == 206;
+        self.response = Some(res);
+        self.skip = if is_partial { 0 } else { aligned };
+        b.base = aligned;
+        b.pos = start;
+        b.eof = false;
+        b.next_stripe = aligned / STRIPE as u64;
+        b.buf.clear();
+        Ok(())
+    }
+
+    /// Read one chunk from the HTTP response, resuming dropped connections via
+    /// Range. Appends decrypted-ready bytes into `b.buf`.
+    fn read_chunk(&mut self, b: &mut Buf) -> io::Result<bool> {
+        let mut chunk = [0u8; READ_CHUNK];
+        for attempt in 0..5 {
+            let Some(res) = self.response.as_mut() else {
+                self.connect(b.base + b.buf.len() as u64 + self.skip, b)
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                continue;
+            };
+            match res.read(&mut chunk) {
+                Ok(0) => {
+                    let downloaded = b.base + b.buf.len() as u64 + self.skip;
+                    if b.total.is_some_and(|t| downloaded < t) && attempt < 4 {
+                        log::debug!("audio stream ended early at {downloaded}; resuming via Range");
+                        std::thread::sleep(Duration::from_millis(100 * (attempt + 1) as u64));
+                        if let Err(e) = self.connect(downloaded, b) {
+                            log::warn!("audio stream resume failed: {e}");
+                        }
+                        continue;
+                    }
+                    b.eof = true;
+                    return Ok(false);
+                }
+                Ok(n) => {
+                    if self.skip > 0 {
+                        let skipped = (self.skip as usize).min(n);
+                        self.skip -= skipped as u64;
+                        if skipped == n {
+                            continue;
+                        }
+                        b.buf.extend_from_slice(&chunk[skipped..n]);
+                    } else {
+                        b.buf.extend_from_slice(&chunk[..n]);
+                    }
+                    return Ok(true);
+                }
+                Err(e) => {
+                    log::warn!("audio stream read error ({e}); resuming via Range");
+                    let downloaded = b.base + b.buf.len() as u64 + self.skip;
+                    std::thread::sleep(Duration::from_millis(100 * (attempt + 1) as u64));
+                    if let Err(err) = self.connect(downloaded, b) {
+                        log::warn!("audio stream resume failed: {err}");
+                    }
+                }
+            }
+        }
+        Err(io::Error::other("audio stream repeatedly interrupted"))
+    }
+}
+
+/// A `Read + Seek` adapter over an HTTP audio stream with background
+/// read-ahead ("headroom") and transparent BF_CBC_STRIPE decryption.
+///
+/// A prefetch thread keeps up to `headroom_mb` of audio buffered ahead of the
+/// playhead, so transient network stalls never interrupt playback. Seeks are
+/// served from the buffer when possible, otherwise via HTTP Range.
+pub struct HttpStream {
+    net: Arc<Mutex<Net>>,
+    buf: Arc<Mutex<Buf>>,
+    cv: Arc<Condvar>,
+    prefetch: Option<JoinHandle<()>>,
+}
+
+impl HttpStream {
+    /// Open an HTTP audio stream. If `deezer_track_id` is `Some`, the stream
+    /// is BF_CBC_STRIPE encrypted and is decrypted transparently.
+    pub fn open(source: &AudioSource, deezer_track_id: Option<u64>) -> Result<Self, PlayerError> {
+        let net = Arc::new(Mutex::new(Net {
+            client: http_client(),
+            url: source.url.clone(),
+            label: source.label.clone(),
+            headers: build_headers(source),
+            response: None,
+            skip: 0,
+        }));
+        let buf = Arc::new(Mutex::new(Buf {
+            buf: Vec::new(),
+            base: 0,
+            pos: 0,
+            total: None,
+            eof: false,
+            bf_key: deezer_track_id.map(track_key),
+            next_stripe: 0,
+            stopped: false,
+        }));
+        let cv = Arc::new(Condvar::new());
+        {
+            let mut n = net.lock().unwrap();
+            let mut b = buf.lock().unwrap();
+            n.connect(0, &mut b)?;
+        }
+
+        // Peek the first (decrypted) bytes to skip ID3v2 tags that confuse
+        // Symphonia's metadata parser (Deezer previews use a zero-size ID3v2.4).
+        {
+            let mut b = buf.lock().unwrap();
+            let mut n = net.lock().unwrap();
+            let mut head = [0u8; 10];
+            while b.readable_end().saturating_sub(b.pos.saturating_sub(b.base)) < 10 {
+                b.decrypt_new();
+                if !n.read_chunk(&mut b)? {
+                    break;
+                }
+            }
+            b.decrypt_new();
+            let readable = b.readable_end() as usize;
+            let offset = (b.pos - b.base) as usize;
+            let count = 10.min(readable.saturating_sub(offset));
+            head[..count].copy_from_slice(&b.buf[offset..offset + count]);
+            if count == 10 && &head[0..3] == b"ID3" {
+                let size = ((head[6] as u64 & 0x7f) << 21)
+                    | ((head[7] as u64 & 0x7f) << 14)
+                    | ((head[8] as u64 & 0x7f) << 7)
+                    | (head[9] as u64 & 0x7f);
+                let skip_to = 10 + size + if head[5] & 0x10 != 0 { 10 } else { 0 };
+                if skip_to >= b.base && skip_to <= b.base + readable as u64 {
+                    b.pos = skip_to;
+                }
+            }
+        }
+
+        // Background prefetch thread keeps headroom filled without ever
+        // blocking the audio thread on network reads.
+        let prefetch = {
+            let net = net.clone();
+            let buf = buf.clone();
+            let cv = cv.clone();
+            Some(std::thread::spawn(move || loop {
+                let headroom = HEADROOM_BYTES.load(Ordering::Relaxed);
+                {
+                    let mut b = buf.lock().unwrap();
+                    if b.stopped {
+                        break;
+                    }
+                    if headroom == 0 || b.eof || b.buffered_ahead() >= headroom {
+                        let (guard, _) = cv.wait_timeout(b, Duration::from_millis(150)).unwrap();
+                        if guard.stopped {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                let res = {
+                    let mut n = net.lock().unwrap();
+                    let mut b = buf.lock().unwrap();
+                    if b.stopped {
+                        break;
+                    }
+                    n.read_chunk(&mut b)
+                };
+                match res {
+                    Ok(true) => {
+                        let mut b = buf.lock().unwrap();
+                        b.decrypt_new();
+                        cv.notify_all();
+                    }
+                    Ok(false) => cv.notify_all(),
+                    Err(e) => {
+                        log::debug!("prefetch paused: {e}");
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            }))
+        };
+        Ok(Self {
+            net,
+            buf,
+            cv,
+            prefetch,
+        })
+    }
+
+    pub fn total_len(&self) -> Option<u64> {
+        self.buf.lock().unwrap().total
+    }
+}
+
 impl Read for HttpStream {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
         }
-        self.trim();
+        let mut b = self.buf.lock().unwrap();
+        b.trim();
         loop {
-            self.decrypt_new();
-            let readable = self.readable_end();
-            if self.pos < self.base + readable {
+            b.decrypt_new();
+            let readable = b.readable_end();
+            if b.pos < b.base + readable {
                 break;
             }
-            let before = self.buf.len();
-            let got_data = self.read_new()?;
+            let before = b.buf.len();
+            let got_data = {
+                let mut n = self.net.lock().unwrap();
+                n.read_chunk(&mut b)?
+            };
             if !got_data {
-                if self.buf.len() == before && self.pos >= self.base + self.buf.len() as u64 {
+                if b.buf.len() == before && b.pos >= b.base + b.buf.len() as u64 {
                     return Ok(0);
                 }
-                self.decrypt_new();
-                if self.pos >= self.base + self.buf.len() as u64 {
+                b.decrypt_new();
+                if b.pos >= b.base + b.buf.len() as u64 {
                     return Ok(0);
                 }
                 break;
             }
         }
-        let offset = (self.pos - self.base) as usize;
-        let readable = self.readable_end() as usize;
+        let offset = (b.pos - b.base) as usize;
+        let readable = b.readable_end() as usize;
         let n = out.len().min(readable.saturating_sub(offset));
-        out[..n].copy_from_slice(&self.buf[offset..offset + n]);
-        self.pos += n as u64;
+        out[..n].copy_from_slice(&b.buf[offset..offset + n]);
+        b.pos += n as u64;
+        self.cv.notify_all();
         Ok(n)
     }
 }
 
 impl Seek for HttpStream {
     fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
-        let end = self.total.unwrap_or(self.base + self.buf.len() as u64) as i64;
+        let mut n = self.net.lock().unwrap();
+        let mut b = self.buf.lock().unwrap();
+        let end = b.total.unwrap_or(b.base + b.buf.len() as u64) as i64;
         let target = match style {
-            SeekFrom::Start(n) => n as i64,
-            SeekFrom::Current(n) => self.pos as i64 + n,
-            SeekFrom::End(n) => end + n,
+            SeekFrom::Start(v) => v as i64,
+            SeekFrom::Current(v) => b.pos as i64 + v,
+            SeekFrom::End(v) => end + v,
         };
         if target < 0 {
             return Err(io::Error::new(
@@ -375,21 +468,57 @@ impl Seek for HttpStream {
             ));
         }
         let t = target as u64;
-        if t >= self.base && t <= self.base + self.readable_end() {
-            // Already buffered (and decrypted) — serve in place.
-            self.pos = t;
+        if t >= b.base && t <= b.base + b.readable_end() {
+            b.pos = t;
+            self.cv.notify_all();
             return Ok(t);
         }
-        self.connect(t)
+        n.connect(t, &mut b)
             .map_err(|e| io::Error::other(e.to_string()))?;
-        self.trim();
+        b.trim();
+        self.cv.notify_all();
         Ok(t)
+    }
+}
+
+impl Drop for HttpStream {
+    fn drop(&mut self) {
+        if let Ok(mut b) = self.buf.lock() {
+            b.stopped = true;
+        }
+        self.cv.notify_all();
+        // Detach the prefetch thread: it exits on its next wake/read.
+        self.prefetch.take();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headroom_setting_is_clamped() {
+        set_headroom_mb(32);
+        assert_eq!(HEADROOM_BYTES.load(Ordering::Relaxed), 32 * 1024 * 1024);
+        set_headroom_mb(0);
+        assert_eq!(HEADROOM_BYTES.load(Ordering::Relaxed), 0);
+        set_headroom_mb(DEFAULT_HEADROOM_MB);
+    }
+
+    #[test]
+    fn buffered_ahead_tracks_playhead() {
+        let b = Buf {
+            buf: vec![0; 1000],
+            base: 5000,
+            pos: 5500,
+            total: Some(10_000),
+            eof: false,
+            bf_key: None,
+            next_stripe: 0,
+            stopped: false,
+        };
+        assert_eq!(b.buffered_ahead(), 500);
+    }
 
     #[test]
     fn stripe_decrypt_roundtrip() {

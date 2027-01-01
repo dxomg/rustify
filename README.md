@@ -277,7 +277,7 @@ is applied live and saved to `config.json` automatically.
 | --- | --- |
 | Theme | 8 presets (`default`, `dracula`, `nord`, `gruvbox`, `tokyo-night`, `solarized`, `rose-pine`, `monochrome`) plus per-slot `#rrggbb` overrides (`accent`, `highlight`, `info`, `fg`, `muted`, `dim`, `error`, `bar_bg`) and reset |
 | Lyrics | Enable/disable, font, line style, case, whole-line mode, source label, context lines, sync offset, provider order |
-| Audio | Default source, audio quality, volume, auto-advance, dzmedia URL, yt-dlp format, YTM search prefix |
+| Audio | Default source, audio quality, volume, auto-advance, dzmedia URL, yt-dlp format, YTM search prefix, stream headroom (MB) |
 | UI | Main area width percentage (`40`–`85`), mouse support, status bar, help hint |
 | Cache | Song cache limit (`512 MB` default; accepts `MB`/`GB`, `0` = off), metadata TTL hours, clear song/metadata caches |
 | Integrations | Discord Rich Presence on/off and Discord application client ID |
@@ -344,6 +344,10 @@ defaults. Example:
 - If librespot's connection drops (`Connection to server closed.`), rustify
   reconnects transparently using cached credentials on the next Spotify request
   (and retries explicitly after connection errors in the TUI).
+- **Streaming headroom**: a background prefetch thread keeps `stream_headroom_mb`
+  (default **16 MB**, adjustable in **Settings → Audio → Stream headroom**) of
+  audio buffered ahead of the playhead, so brief network drops don't interrupt
+  playback. Dropped connections resume via HTTP Range with backoff.
 - **Linux ALSA**: output uses a 4096-frame buffer and logs stream errors via
   `RUST_LOG=warn` instead of printing raw stderr. If the default ALSA device
   suspends or hits an xrun (`snd_pcm_avail_delay ... I/O error (5)`), rustify

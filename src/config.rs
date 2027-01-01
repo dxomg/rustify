@@ -754,6 +754,8 @@ pub struct Config {
     pub deezer_token: Option<String>,
     /// Playback volume from 0.0 to 1.0.
     pub volume: f32,
+    /// MB of audio to prefetch ahead of the playhead (0 disables; default 16).
+    pub stream_headroom_mb: u64,
     /// Color theme and custom colors.
     pub theme: Theme,
     /// Custom keybindings.
@@ -783,6 +785,7 @@ impl Default for Config {
             deezer_full_url_template: None,
             deezer_token: None,
             volume: 0.85,
+            stream_headroom_mb: 16,
             theme: Theme::default(),
             keys: KeyBindings::default(),
             lyrics: LyricsSettings::default(),

@@ -95,6 +95,7 @@ async fn run() -> Result<(), AppError> {
         }
         None => {
             cache::init(&cfg)?;
+            http_stream::set_headroom_mb(cfg.stream_headroom_mb);
             let spotify = match Spotify::connect(&cfg).await {
                 Ok(s) => s,
                 Err(SpotifyError::NotLoggedIn) => {

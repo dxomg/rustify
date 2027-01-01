@@ -71,6 +71,7 @@ pub enum TextField {
     DzmediaUrl,
     CacheLimit,
     DiscordClientId,
+    StreamHeadroom,
 }
 
 impl TextField {
@@ -88,6 +89,7 @@ impl TextField {
             Self::DzmediaUrl => "dzmedia URL (blank = off)",
             Self::CacheLimit => "song cache limit (MB or GB, 0 = off)",
             Self::DiscordClientId => "Discord client ID (blank = built-in)",
+            Self::StreamHeadroom => "stream headroom in MB (0 = off)",
         }
     }
 
@@ -105,6 +107,7 @@ impl TextField {
             Self::DzmediaUrl => cfg.dzmedia_url.clone().unwrap_or_default(),
             Self::CacheLimit => crate::cache::format_size_mb(cfg.cache.max_songs_mb),
             Self::DiscordClientId => cfg.rich_presence.discord_client_id.clone().unwrap_or_default(),
+            Self::StreamHeadroom => cfg.stream_headroom_mb.to_string(),
         }
     }
 
@@ -128,6 +131,13 @@ impl TextField {
                 crate::cache::set_audio_limit(cfg.cache.max_songs_mb);
             }
             Self::DiscordClientId => cfg.rich_presence.discord_client_id = opt,
+            Self::StreamHeadroom => {
+                cfg.stream_headroom_mb = opt
+                    .as_deref()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(cfg.stream_headroom_mb);
+                crate::http_stream::set_headroom_mb(cfg.stream_headroom_mb);
+            }
         }
     }
 }
@@ -145,7 +155,7 @@ impl SettingsTab {
         match self {
             Self::Theme => 10,
             Self::Lyrics => 12,
-            Self::Audio => 7,
+            Self::Audio => 8,
             Self::Ui => 4,
             Self::Cache => 4,
             Self::Integrations => 2,
@@ -204,6 +214,15 @@ fn row(cfg: &Config, tab: SettingsTab, idx: usize) -> Option<(String, String, Op
             4 => ("dzmedia URL".into(), cfg.dzmedia_url.clone().unwrap_or("(disabled)".into()), Some(TextField::DzmediaUrl)),
             5 => ("yt-dlp format".into(), cfg.ytdlp_format.clone().unwrap_or("(auto)".into()), Some(TextField::YtdlpFormat)),
             6 => ("ytm search prefix".into(), cfg.ytm_search_prefix.clone(), None),
+            7 => (
+                "stream headroom".into(),
+                if cfg.stream_headroom_mb == 0 {
+                    "off".into()
+                } else {
+                    format!("{} MB", cfg.stream_headroom_mb)
+                },
+                Some(TextField::StreamHeadroom),
+            ),
             _ => return None,
         },
         SettingsTab::Ui => match idx {
@@ -341,6 +360,12 @@ pub fn cycle(cfg: &mut Config, tab: SettingsTab, idx: usize, dir: i32) -> Option
             }
             3 => {
                 cfg.auto_advance = !cfg.auto_advance;
+                None
+            }
+            7 => {
+                cfg.stream_headroom_mb =
+                    (cfg.stream_headroom_mb as i64 + dir as i64 * 4).clamp(0, 128) as u64;
+                crate::http_stream::set_headroom_mb(cfg.stream_headroom_mb);
                 None
             }
             6 => {
