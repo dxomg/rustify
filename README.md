@@ -341,7 +341,8 @@ defaults. Example:
   (via `ISystemMediaTransportControlsInterop` on a hidden top-level window),
   publishing title/artist/album and Play/Paused/Stopped status to Windows' Now
   Playing / media controls and receiving Play/Pause/Next/Previous/Stop button
-  events. Global media-key hotkeys are used as a fallback if SMTC can't register.
+  events. rustify does **not** grab global volume/media-key hotkeys, so system
+  volume and media keys keep working normally.
 - **Linux MPRIS2**: rustify registers as `org.mpris.MediaPlayer2.rustify`, so
   GNOME/KDE/system media controls and global media keys see it as a music app
   and control playback (pure-Rust `zbus`, no libdbus required). If no D-Bus

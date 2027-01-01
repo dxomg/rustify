@@ -28,6 +28,7 @@ pub struct MediaState {
     pub duration_us: i64,
     pub position_us: i64,
     pub volume: f64,
+    pub cover_url: Option<String>,
 }
 
 #[derive(Clone)]

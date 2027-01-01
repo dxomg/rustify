@@ -1443,6 +1443,7 @@ impl App {
             duration_us,
             position_us: self.player.position().as_micros().min(i64::MAX as u128) as i64,
             volume: self.player.volume() as f64,
+            cover_url: cover_url.clone(),
         });
         let started_at = self.track_started_at.unwrap_or(0);
         let ends_at = if status == "Playing" && started_at > 0 && duration_us > 0 {
