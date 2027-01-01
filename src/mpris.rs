@@ -58,6 +58,8 @@ impl MediaControl {
         if *cur == state {
             return;
         }
+        #[cfg(target_os = "windows")]
+        crate::windows_media::update(&state);
         *cur = state;
         #[cfg(target_os = "linux")]
         linux::notify();

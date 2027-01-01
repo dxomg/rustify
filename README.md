@@ -336,12 +336,12 @@ defaults. Example:
 
 - **Media keys**: Play/Pause, Next, Previous (restarts if >3s in), Stop, and
   volume keys are handled directly via crossterm's `MediaKeyCode`.
-- **Windows media keys**: rustify sets the process AppUserModelID
-  (`dxomg.rustify`) so its WASAPI audio session is identified in Windows'
-  volume mixer, and registers **global hotkeys** for Play/Pause, Next, Previous,
-  Stop, Volume Up/Down — so physical media keys work even when Windows Terminal
-  holds focus. (Windows' SMTC "Now Playing" metadata UI is not published; that
-  requires a WinRT media-session publisher.)
+- **Windows SMTC**: rustify sets the process AppUserModelID (`dxomg.rustify`)
+  and registers a real **WinRT SystemMediaTransportControls** media session
+  (via `ISystemMediaTransportControlsInterop` on a hidden top-level window),
+  publishing title/artist/album and Play/Paused/Stopped status to Windows' Now
+  Playing / media controls and receiving Play/Pause/Next/Previous/Stop button
+  events. Global media-key hotkeys are used as a fallback if SMTC can't register.
 - **Linux MPRIS2**: rustify registers as `org.mpris.MediaPlayer2.rustify`, so
   GNOME/KDE/system media controls and global media keys see it as a music app
   and control playback (pure-Rust `zbus`, no libdbus required). If no D-Bus
