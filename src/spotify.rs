@@ -1018,37 +1018,48 @@ impl Spotify {
             );
             save_auth(&auth)?;
         }
-        let res = self
-            .api_client
-            .get(format!("https://spclient.wg.spotify.com/playlist/v2/playlist/{bare}"))
-            .bearer_auth(&auth.access_token)
-            .header("client-token", client_token)
-            .header("Origin", "https://open.spotify.com")
-            .header("User-Agent", WEB_USER_AGENT)
-            .send()
-            .await?;
-        if !res.status().is_success() {
-            return Err(SpotifyError::Api(res.status().as_u16(), "playlist get".into()));
-        }
         use protobuf::Message;
-        let content = librespot_protocol::playlist4_external::SelectedListContent::parse_from_bytes(
-            &res.bytes().await?,
-        )
-        .map_err(|e| SpotifyError::Api(0, format!("playlist protobuf: {e}")))?;
-        let map = content
-            .contents
-            .into_option()
-            .map(|c| {
-                c.items
-                    .into_iter()
-                    .filter_map(|item| {
-                        let attrs = item.attributes.into_option()?;
-                        Some((item.uri?, bytes_to_base62(attrs.item_id?)))
+        let mut last_status = None;
+        for attempt in 0..5 {
+            let res = self
+                .api_client
+                .get(format!("https://spclient.wg.spotify.com/playlist/v2/playlist/{bare}"))
+                .bearer_auth(&auth.access_token)
+                .header("client-token", client_token.clone())
+                .header("Origin", "https://open.spotify.com")
+                .header("User-Agent", WEB_USER_AGENT)
+                .send()
+                .await?;
+            if res.status().is_success() {
+                let c = librespot_protocol::playlist4_external::SelectedListContent::parse_from_bytes(
+                    &res.bytes().await?,
+                )
+                .map_err(|e| SpotifyError::Api(0, format!("playlist protobuf: {e}")))?;
+                let map: HashMap<String, String> = c
+                    .contents
+                    .into_option()
+                    .map(|items| {
+                        items
+                            .items
+                            .into_iter()
+                            .filter_map(|item| {
+                                let attrs = item.attributes.into_option()?;
+                                Some((item.uri?, bytes_to_base62(attrs.item_id?)))
+                            })
+                            .collect()
                     })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(map)
+                    .unwrap_or_default();
+                if !map.is_empty() || attempt == 4 {
+                    return Ok(map);
+                }
+            } else {
+                last_status = Some(res.status().as_u16());
+            }
+            if attempt < 4 {
+                tokio::time::sleep(Duration::from_millis(400 * (attempt + 1) as u64)).await;
+            }
+        }
+        Err(SpotifyError::Api(last_status.unwrap_or(500), "playlist get".into()))
     }
 
     pub async fn remove_from_playlist(

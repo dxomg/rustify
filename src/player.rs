@@ -46,6 +46,8 @@ struct Inner {
     volume_milli: AtomicU32,
     error: Mutex<Option<String>>,
     spectrum: Spectrum,
+    sink: Mutex<Option<rodio::stream::MixerDeviceSink>>,
+    stream_error: Arc<AtomicBool>,
 }
 
 /// Non-blocking, controllable audio-only player.
@@ -64,6 +66,8 @@ impl AudioPlayer {
                 volume_milli: AtomicU32::new((volume.clamp(0.0, 1.0) * 1000.0) as u32),
                 error: Mutex::new(None),
                 spectrum: Spectrum::default(),
+                sink: Mutex::new(None),
+                stream_error: Arc::new(AtomicBool::new(false)),
             }),
         }
     }
@@ -239,23 +243,25 @@ fn reopen_input(
 /// Open the default output device with a generous buffer (avoids ALSA xrun /
 /// `snd_pcm_avail_delay` EIO errors on dmix/PipeWire/PulseAudio) and a custom
 /// error callback that signals recovery instead of printing to stderr.
-fn open_sink(
-    errored: Arc<AtomicBool>,
-) -> Result<rodio::stream::MixerDeviceSink, PlayerError> {
-    let builder = DeviceSinkBuilder::from_default_device()
-        .map_err(|e| PlayerError::Sink(e.to_string()))?
-        .with_buffer_size(rodio::cpal::BufferSize::Fixed(4096))
-        .with_error_callback(move |err| {
-            log::warn!("audio stream error: {err}");
-            errored.store(true, Ordering::SeqCst);
-        });
-    let mut sink = builder
-        .open_sink_or_fallback()
-        .map_err(|e| PlayerError::Sink(e.to_string()))?;
-    // Rodio prints a message to stderr every time a DeviceSink is dropped
-    // (i.e. on every song switch) unless disabled.
-    sink.log_on_drop(false);
-    Ok(sink)
+impl Inner {
+    /// Open the default output device with a generous buffer (avoids ALSA xrun /
+    /// `snd_pcm_avail_delay` EIO errors) and a custom error callback that
+    /// signals recovery instead of printing to stderr.
+    fn open_sink(&self) -> Result<rodio::stream::MixerDeviceSink, PlayerError> {
+        let errored = self.stream_error.clone();
+        let builder = DeviceSinkBuilder::from_default_device()
+            .map_err(|e| PlayerError::Sink(e.to_string()))?
+            .with_buffer_size(rodio::cpal::BufferSize::Fixed(8192))
+            .with_error_callback(move |err| {
+                log::warn!("audio stream error: {err}");
+                errored.store(true, Ordering::SeqCst);
+            });
+        let mut sink = builder
+            .open_sink_or_fallback()
+            .map_err(|e| PlayerError::Sink(e.to_string()))?;
+        sink.log_on_drop(false);
+        Ok(sink)
+    }
 }
 
 fn play_inner(
@@ -263,14 +269,23 @@ fn play_inner(
     source: &AudioSource,
     cache_key: Option<String>,
 ) -> Result<(), PlayerError> {
+    // Keep the ALSA/WASAPI sink open across tracks so switching songs doesn't
+    // close and reopen the device mid-transition.
+    let mut sink_guard = inner
+        .sink
+        .lock()
+        .map_err(|_| PlayerError::Sink("sink lock poisoned".into()))?;
+    if sink_guard.is_none() {
+        *sink_guard = Some(inner.open_sink()?);
+    }
     let mut resume_at = Duration::ZERO;
     let mut last_err = String::new();
     let mut ticket: Option<CacheTicket> = None;
     for attempt in 0..4 {
+        inner.stream_error.store(false, Ordering::SeqCst);
         if let Some(t) = ticket.take() {
             t.abort(cache::audio());
         }
-        let errored = Arc::new(AtomicBool::new(false));
         let (decoder, new_ticket) =
             open_decoder(source, if resume_at.is_zero() { cache_key.clone() } else { None })?;
         ticket = new_ticket;
@@ -278,19 +293,7 @@ fn play_inner(
             decoder,
             inner.spectrum.clone(),
         ));
-        let sink = match open_sink(errored.clone()) {
-            Ok(sink) => sink,
-            Err(err) => {
-                last_err = err.to_string();
-                log::warn!("opening audio sink failed (attempt {}): {last_err}", attempt + 1);
-                if attempt + 1 < 4 {
-                    std::thread::sleep(Duration::from_millis(300 * (attempt + 1) as u64));
-                    continue;
-                }
-                return Err(err);
-            }
-        };
-        let player = Player::connect_new(sink.mixer());
+        let player = Player::connect_new(sink_guard.as_ref().unwrap().mixer());
         player.set_volume(inner.volume_milli.load(Ordering::Relaxed) as f32 / 1000.0);
         if inner.paused.load(Ordering::SeqCst) {
             player.pause();
@@ -302,7 +305,7 @@ fn play_inner(
         *inner.player.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? = Some(player);
 
         let recovery_pos = loop {
-            if errored.load(Ordering::SeqCst) {
+            if inner.stream_error.load(Ordering::SeqCst) {
                 let pos = inner
                     .player
                     .lock()
@@ -321,7 +324,6 @@ fn play_inner(
                 *inner.player.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? = None;
                 inner.paused.store(false, Ordering::SeqCst);
                 inner.done.store(true, Ordering::SeqCst);
-                drop(sink);
                 if let Some(t) = ticket.take() {
                     t.commit(cache::audio());
                 }
@@ -329,12 +331,20 @@ fn play_inner(
             }
             std::thread::sleep(Duration::from_millis(80));
         };
-        drop(sink);
         if let Some(pos) = recovery_pos {
             resume_at = pos;
         }
         if attempt + 1 < 4 {
             log::warn!("audio stream interrupted; recreating sink and resuming at {resume_at:?}");
+            *sink_guard = None;
+            *sink_guard = match inner.open_sink() {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    last_err = e.to_string();
+                    std::thread::sleep(Duration::from_millis(250 * (attempt + 1) as u64));
+                    continue;
+                }
+            };
             std::thread::sleep(Duration::from_millis(250 * (attempt + 1) as u64));
         } else {
             if let Some(t) = ticket.take() {

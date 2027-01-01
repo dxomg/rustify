@@ -5,7 +5,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use blowfish::Blowfish;
@@ -27,6 +27,8 @@ const READ_CHUNK: usize = 64 * 1024;
 const MAX_BUFFER: u64 = 64 * 1024 * 1024;
 /// Default read-ahead headroom (MB) prefetched by the background thread.
 const DEFAULT_HEADROOM_MB: u64 = 16;
+/// Minimum audio bytes buffered before playback begins (avoids start stutter).
+const START_BUFFER: u64 = 512 * 1024;
 static HEADROOM_BYTES: AtomicU64 = AtomicU64::new(DEFAULT_HEADROOM_MB * 1024 * 1024);
 
 /// Configure how many MB of audio ahead of the playhead to keep buffered.
@@ -399,6 +401,21 @@ impl HttpStream {
                 }
             }))
         };
+        // Wait briefly for a small startup cushion so the decoder starts with
+        // audio already in memory instead of stuttering on the first chunks.
+        let target = START_BUFFER.min(
+            HEADROOM_BYTES
+                .load(Ordering::Relaxed)
+                .max(START_BUFFER / 2),
+        );
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        let mut b = buf.lock().unwrap();
+        while !b.eof && b.buffered_ahead() < target && Instant::now() < deadline {
+            let (guard, _) = cv.wait_timeout(b, Duration::from_millis(100)).unwrap();
+            b = guard;
+        }
+        drop(b);
+
         Ok(Self {
             net,
             buf,

@@ -346,7 +346,7 @@ defaults. Example:
   (default **16 MB**, adjustable in **Settings → Audio → Stream headroom**) of
   audio buffered ahead of the playhead, so brief network drops don't interrupt
   playback. Dropped connections resume via HTTP Range with backoff.
-- **Linux ALSA**: output uses a 4096-frame buffer and logs stream errors via
+- **Linux ALSA**: output uses an 8192-frame buffer and logs stream errors via
   `RUST_LOG=warn` instead of printing raw stderr. If the default ALSA device
   suspends or hits an xrun (`snd_pcm_avail_delay ... I/O error (5)`), rustify
   recreates the output stream and resumes from the current position. If the
