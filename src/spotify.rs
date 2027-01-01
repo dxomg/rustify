@@ -840,7 +840,7 @@ impl Spotify {
             .ok_or_else(|| SpotifyError::InvalidUri(format!("not a playlist URI: {uri}")))
     }
 
-    /// Batch lookup of Liked Songs status for a list of track URIs.
+    /// Batch lookup of Liked Songs status via pathfinder `areEntitiesInLibrary`.
     pub async fn liked_status(
         &self,
         track_uris: &[String],
@@ -849,22 +849,34 @@ impl Spotify {
         if uris.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
-        let ids = uris
-            .iter()
-            .map(|u| Self::track_id(u))
-            .collect::<Vec<_>>()
-            .join(",");
         let v = self
-            .api(
-                reqwest::Method::GET,
-                &format!("/me/tracks/contains?ids={ids}"),
-                None,
+            .graph_call(
+                "areEntitiesInLibrary",
+                "6ec3f767111e1f88a68058560f961161679d2cd4805ff3b8cb4b25c83ccbd6e0",
+                serde_json::json!({ "uris": uris }),
             )
             .await?;
-        let flags = v
-            .as_array()
-            .map(|a| a.iter().map(|b| b.as_bool().unwrap_or(false)).collect())
-            .unwrap_or_default();
+        let lookup = v.pointer("/data/lookup").and_then(|x| x.as_array());
+        let flags = uris
+            .iter()
+            .enumerate()
+            .map(|(i, uri)| {
+                // Entries are returned in request order; some responses also
+                // carry a `uri` field, so prefer matching that when present.
+                let entry = lookup.and_then(|l| {
+                    l.iter()
+                        .find(|e| e.get("uri").and_then(|u| u.as_str()) == Some(uri.as_str()))
+                        .or_else(|| l.get(i))
+                });
+                entry
+                    .and_then(|e| {
+                        e.get("saved")
+                            .or_else(|| e.pointer("/data/saved"))
+                            .and_then(|s| s.as_bool())
+                    })
+                    .unwrap_or(false)
+            })
+            .collect();
         Ok((uris, flags))
     }
 
@@ -1182,7 +1194,11 @@ mod tests {
             let uri = tracks[0].uri.clone();
 
             sp.set_liked(&[uri.clone()], true).await.expect("like via pathfinder");
+            let (_, flags) = sp.liked_status(&[uri.clone()]).await.expect("liked_status");
+            assert_eq!(flags, vec![true], "liked_status should see newly liked track");
             sp.set_liked(&[uri.clone()], false).await.expect("unlike via pathfinder");
+            let (_, flags) = sp.liked_status(&[uri.clone()]).await.expect("liked_status");
+            assert_eq!(flags, vec![false], "liked_status should see unliked track");
 
             let (name, pl) = sp
                 .create_playlist("rustify-tmp-test", false)
