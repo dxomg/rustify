@@ -448,6 +448,13 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         lyrics: None,
         rects: LayoutRects::default(),
     };
+    log::info!(
+        "startup: source={} quality={} headroom={}MB cache_limit={}MB",
+        app.cfg.source,
+        app.cfg.audio_quality,
+        app.cfg.stream_headroom_mb,
+        app.cfg.cache.max_songs_mb
+    );
     app.load_playlists(tx.clone());
     let warm_http = app.http.clone();
     tokio::spawn(async move {
@@ -1210,6 +1217,13 @@ impl App {
         };
         self.play_request_id = self.play_request_id.wrapping_add(1);
         let req_id = self.play_request_id;
+        log::info!(
+            "play_current req={} '{}' source={} quality={}",
+            req_id,
+            track.display(),
+            self.cfg.source,
+            self.cfg.audio_quality
+        );
         self.status = format!("Resolving audio for {}…", track.name);
         self.resolving = true;
         self.now_playing = Some(track.clone());
@@ -1240,6 +1254,7 @@ impl App {
                 cached_path: Some(path),
                 fingerprint: None,
             };
+            log::info!("cache HIT complete req={} key={}", req_id, cache_key);
             let _ = tx.send(Msg::Audio(cached, track, None, req_id, None));
             return;
         }
@@ -1251,6 +1266,13 @@ impl App {
         // Start immediately from a previously cached prefix and splice into the
         // freshly resolved stream when it arrives (no waiting on the proxy).
         if let Some((path, cached_len, fingerprint)) = cache::audio().partial(&cache_key) {
+            log::info!(
+                "cache HIT partial req={} key={} len={} fp={}",
+                req_id,
+                cache_key,
+                cached_len,
+                fingerprint
+            );
             started_from_partial.store(true, std::sync::atomic::Ordering::SeqCst);
             self.audio_label = "cached prefix → streaming".to_string();
             let partial = AudioSource {
@@ -1270,9 +1292,18 @@ impl App {
             let _ = tx.send(Msg::Audio(partial, track.clone(), None, req_id, Some(pending)));
         }
         let flag = started_from_partial.clone();
+        let resolve_started = std::time::Instant::now();
         tokio::spawn(async move {
             match sources::resolve(&http, &track, cfg.source, &cfg).await {
                 Ok(audio) => {
+                    log::info!(
+                        "resolved req={} in {:?}: label='{}' fp={:?} url_host={}",
+                        req_id,
+                        resolve_started.elapsed(),
+                        audio.label,
+                        audio.fingerprint,
+                        audio.url.split('/').nth(2).unwrap_or("?")
+                    );
                     let instant = flag.load(std::sync::atomic::Ordering::SeqCst);
                     let _ = stream_tx.send(audio.clone());
                     if !instant {
@@ -1280,6 +1311,7 @@ impl App {
                     }
                 }
                 Err(err) => {
+                    log::warn!("resolve failed req={} after {:?}: {err}", req_id, resolve_started.elapsed());
                     drop(stream_tx);
                     if !flag.load(std::sync::atomic::Ordering::SeqCst) {
                         let _ = tx.send(Msg::ResolveError(err.to_string(), req_id));
@@ -2005,6 +2037,7 @@ impl App {
             Msg::Tick => {
                 self.publish_media();
                 if let Some(err) = self.player.last_error() {
+                    log::warn!("playback error: {err}");
                     self.status = format!("playback error: {err}");
                     self.status_error = true;
                     self.now_playing = None;
@@ -2160,6 +2193,12 @@ impl App {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs());
+                log::info!(
+                    "audio handed to player req={} label='{}' pending={}",
+                    req_id,
+                    audio.label,
+                    pending.is_some()
+                );
                 self.audio_label = audio.label.clone();
                 self.status = format!("Buffering {}…", track.name);
                 let ready_tx = tx.clone();
@@ -2174,6 +2213,7 @@ impl App {
                 }
                 self.resolving = false;
                 if let Some(track) = &self.now_playing {
+                    log::info!("audio PLAYING req={} '{}' label='{}'", req_id, track.name, self.audio_label);
                     self.status = format!(
                         "Playing {} — {} ({:?})",
                         track.name, self.audio_label, self.cfg.source
@@ -2193,10 +2233,12 @@ impl App {
                 self.loading = false;
                 self.resolving = false;
                 self.now_playing = None;
+                log::warn!("resolve error req={req_id}: {err}");
                 self.status = err;
                 self.status_error = true;
             }
             Msg::OpError(err) => {
+                log::warn!("operation failed: {err}");
                 self.loading = false;
                 self.status = err;
                 self.status_error = true;
@@ -2676,6 +2718,7 @@ impl App {
                     Source::Preview => Source::Auto,
                 };
                 self.save_cfg();
+                log::info!("source cycled to {} (queue_index={:?})", self.cfg.source, self.queue_index);
                 if self.queue_index.is_some() {
                     self.status = format!("Source: {} — reloading track…", self.cfg.source);
                     self.play_current(tx);

@@ -614,6 +614,7 @@ pub async fn resolve(
     let deadline = Instant::now() + Duration::from_secs(35);
 
     let mut failures = Vec::new();
+    log::info!("yt_proxy::resolve start '{}' quality={quality}", track.display());
     // First pass uses known-good + seed instances immediately (no registry wait).
     if let Some(src) = try_instances(
         client,
@@ -671,6 +672,7 @@ async fn try_instances(
             ProxyKind::Invidious => search_invidious(client, &inst.base, query, expected, secs).await,
             ProxyKind::Piped => search_piped(client, &inst.base, query, expected, secs).await,
         };
+        log::debug!("yt_proxy trying {} ({:?})", inst.base, inst.kind);
         let Some(video_id) = video_id else {
             failures.push(format!("{}(search)", inst.base));
             continue;
@@ -695,6 +697,15 @@ async fn try_instances(
             failures.push(format!("{}(stream)", inst.base));
             continue;
         }
+        log::info!(
+            "yt_proxy selected {} video={} {} bitrate={} fp=ytm:{}:{}",
+            inst.base,
+            video_id,
+            chosen.container,
+            chosen.bitrate,
+            chosen.container,
+            chosen.bitrate
+        );
         note_good(&inst.base);
         return Some(AudioSource {
             url: chosen.url,

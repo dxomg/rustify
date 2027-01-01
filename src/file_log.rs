@@ -1,0 +1,82 @@
+//! Persistent file logger for debugging playback/caching/proxy issues.
+//! Writes `<config>/rustify.log` with a bounded size (rotates to
+//! `rustify.log.old` on startup), always enabled so users can reproduce an
+//! issue and hand over the log without setting environment variables.
+
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use log::{Level, LevelFilter, Log, Metadata, Record};
+
+const MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+struct FileLogger {
+    file: Mutex<fs::File>,
+    stderr: bool,
+}
+
+impl Log for FileLogger {
+    fn enabled(&self, metadata: &Metadata) -> bool {
+        // Keep DEBUG for rustify's own timeline logs, but avoid noisy DEBUG
+        // traces from reqwest / librespot-core.
+        metadata.level() <= Level::Info
+            || (metadata.level() <= Level::Debug && metadata.target().starts_with("rustify"))
+    }
+
+    fn log(&self, record: &Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let millis = now.as_millis() % 1000;
+        let secs = now.as_secs();
+        let line = format!(
+            "[{secs}.{millis:03}] {:>5} {}:{}: {}\n",
+            record.level(),
+            record.file().unwrap_or("?"),
+            record.line().unwrap_or(0),
+            record.args()
+        );
+        if let Ok(mut f) = self.file.lock() {
+            let _ = f.write_all(line.as_bytes());
+        }
+        if self.stderr {
+            eprint!("{line}");
+        }
+    }
+
+    fn flush(&self) {
+        if let Ok(mut f) = self.file.lock() {
+            let _ = f.flush();
+        }
+    }
+}
+
+/// Install the file logger. Also mirrors to stderr when `RUST_LOG` is set.
+pub fn init() {
+    let Some(dir) = crate::config::Config::dir().ok() else { return };
+    let path = dir.join("rustify.log");
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > MAX_BYTES {
+            let _ = fs::rename(&path, dir.join("rustify.log.old"));
+        }
+    }
+    let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) else {
+        return;
+    };
+    let stderr = std::env::var_os("RUST_LOG").is_some();
+    let logger = Box::new(FileLogger {
+        file: Mutex::new(file),
+        stderr,
+    });
+    if log::set_boxed_logger(logger).is_ok() {
+        log::set_max_level(LevelFilter::Debug);
+    }
+    log::info!("rustify started; logging to {}", path.display());
+}

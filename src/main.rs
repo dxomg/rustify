@@ -2,6 +2,7 @@ mod block_font;
 mod cache;
 mod config;
 mod deezer_proxy;
+mod file_log;
 mod http_stream;
 mod icons;
 mod lyrics;
@@ -64,7 +65,7 @@ enum Commands {
 
 #[tokio::main]
 async fn main() {
-    let _ = env_logger::try_init();
+    file_log::init();
     // `opus-decoder` can panic on unusual CELT packets in debug builds. We catch
     // and skip those packets, so suppress their stderr panic output to avoid
     // corrupting the TUI's alternate screen.

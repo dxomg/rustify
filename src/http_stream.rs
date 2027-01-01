@@ -351,6 +351,7 @@ impl HttpStream {
             stopped: false,
         }));
         let cv = Arc::new(Condvar::new());
+        let open_started = Instant::now();
         {
             let mut n = net.lock().unwrap();
             let mut b = buf.lock().unwrap();
@@ -461,6 +462,13 @@ impl HttpStream {
             b = guard;
         }
         drop(b);
+        let total_hint = buf.lock().unwrap().total;
+        log::info!(
+            "HttpStream::open '{}' in {:?} (total={total_hint:?}, enc={})",
+            source.label,
+            open_started.elapsed(),
+            deezer_track_id.is_some()
+        );
 
         Ok(Self {
             net,

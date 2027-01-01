@@ -5,7 +5,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
@@ -180,9 +180,11 @@ impl AudioPlayer {
         if let Ok(mut e) = self.inner.error.lock() {
             *e = None;
         }
+        log::info!("play() gen={gen} label='{}' pending={}", source.label, pending.is_some());
         let inner = self.inner.clone();
         std::thread::spawn(move || {
             if let Err(err) = play_inner(&inner, &source, cache_key, gen, pending, on_ready) {
+                log::warn!("play_inner gen={gen} failed: {err}");
                 if inner.generation.load(Ordering::SeqCst) == gen {
                     if let Ok(mut e) = inner.error.lock() {
                         *e = Some(err.to_string());
@@ -487,6 +489,7 @@ impl Inner {
 
 fn finish_ticket(slot: &Arc<Mutex<Option<CacheTicket>>>, action: &str) {
     let Some(ticket) = slot.lock().unwrap().take() else { return };
+    log::info!("cache ticket {action}");
     match action {
         "commit" => ticket.commit(cache::audio()),
         "keep" => ticket.keep_partial(cache::audio()),
@@ -524,11 +527,13 @@ fn play_inner(
         }
         inner.stream_error.store(false, Ordering::SeqCst);
         finish_ticket(&inner.ticket, "abort");
+        let decode_started = Instant::now();
         let (decoder, new_ticket) = open_decoder(
             source,
             if resume_at.is_zero() { cache_key.clone() } else { None },
             0,
         )?;
+        log::info!("decoder opened gen={gen} in {:?} label='{}'", decode_started.elapsed(), source.label);
         *inner.ticket.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? = new_ticket;
         if !current() {
             finish_ticket(&inner.ticket, "keep");
@@ -545,9 +550,11 @@ fn play_inner(
         };
         // Decode/analyze on a background thread so the OS audio callback only
         // reads ready PCM from memory, eliminating startup and mid-song stutter.
+        let preroll_started = Instant::now();
         let tapped = AudioTap::new(base, inner.spectrum.clone());
         let playable: Box<dyn Source<Item = f32> + Send> =
             Box::new(PcmSource::spawn(Box::new(tapped)));
+        log::info!("PCM preroll ready gen={gen} in {:?}", preroll_started.elapsed());
         let player = Player::connect_new(sink_guard.as_ref().unwrap().mixer());
         player.set_volume(inner.volume_milli.load(Ordering::Relaxed) as f32 / 1000.0);
         if inner.paused.load(Ordering::SeqCst) {

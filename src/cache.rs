@@ -367,6 +367,8 @@ impl CacheTicket {
             if let Err(e) = cache.commit(&st.key, &st.tmp) {
                 log::warn!("song cache commit failed: {e}");
                 cache.abort(&st.tmp);
+            } else {
+                log::info!("committed full cached song {}", st.key);
             }
         } else {
             self.abort(cache);
@@ -387,8 +389,10 @@ impl CacheTicket {
             let _ = w.flush();
         }
         if st.written >= MIN_PARTIAL_BYTES {
+            log::info!("kept partial cache {} ({} bytes, fp={})", st.key, st.written, st.fingerprint);
             cache.write_partial_meta(&st.key, &st.fingerprint, st.written);
         } else {
+            log::info!("discarded tiny partial cache {} ({} bytes)", st.key, st.written);
             cache.abort(&st.tmp);
         }
     }
