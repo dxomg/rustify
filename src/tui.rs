@@ -300,7 +300,6 @@ struct App {
     player: AudioPlayer,
     media: MediaControl,
     rich_presence: RichPresence,
-    track_started_at: Option<u64>,
     view: View,
     playlist_name: String,
     current_playlist_uri: Option<String>,
@@ -405,7 +404,6 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         player: AudioPlayer::new(volume),
         media,
         rich_presence: RichPresence::new(&cfg),
-        track_started_at: None,
         cfg,
         colors,
         spotify,
@@ -1445,9 +1443,18 @@ impl App {
             volume: self.player.volume() as f64,
             cover_url: cover_url.clone(),
         });
-        let started_at = self.track_started_at.unwrap_or(0);
-        let ends_at = if status == "Playing" && started_at > 0 && duration_us > 0 {
-            started_at.saturating_add((duration_us / 1_000_000) as u64)
+        // Derive Discord timestamps from the player's actual position, not from
+        // when the resolve started: this stays accurate across buffering,
+        // pausing/resuming and seeking.
+        let elapsed = self.player.position().as_secs() as i64;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let started_at = now.saturating_sub(elapsed);
+        let total_secs = duration_us / 1_000_000;
+        let ends_at = if status == "Playing" && total_secs > elapsed {
+            started_at.saturating_add(total_secs)
         } else {
             0
         };
@@ -1457,14 +1464,13 @@ impl App {
             album: album.clone(),
             cover_url,
             playing: status == "Playing",
-            started_at: started_at as i64,
-            ends_at: ends_at as i64,
+            started_at,
+            ends_at,
         });
     }
 
     fn stop_playback(&mut self) {
         self.play_request_id = self.play_request_id.wrapping_add(1);
-        self.track_started_at = None;
         self.player.stop();
         self.resolving = false;
         self.now_playing = None;
@@ -2219,10 +2225,6 @@ impl App {
                     return;
                 }
                 self.resolving = false;
-                self.track_started_at = Some(std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs());
                 log::info!(
                     "audio handed to player req={} label='{}' pending={} fp={:?}",
                     req_id,

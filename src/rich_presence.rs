@@ -1,8 +1,13 @@
 use std::{
     io::{Read, Write},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
+
+use tokio::sync::mpsc;
 
 use crate::config::Config;
 
@@ -33,7 +38,7 @@ pub struct PresenceState {
     pub album: String,
     pub cover_url: Option<String>,
     pub playing: bool,
-    /// Unix timestamp (seconds) when the current track started.
+    /// Unix timestamp (seconds) when the current track started at its current position.
     pub started_at: i64,
     /// Unix timestamp (seconds) when the current track is expected to end.
     pub ends_at: i64,
@@ -41,96 +46,142 @@ pub struct PresenceState {
 
 #[derive(Clone)]
 pub struct RichPresence {
-    inner: Arc<Mutex<Option<DiscordIpc>>>,
-    client_id: Option<String>,
+    tx: mpsc::UnboundedSender<(u64, Option<PresenceState>)>,
+    client_id: Arc<Mutex<Option<String>>>,
     enabled: bool,
     last: Arc<Mutex<Option<(PresenceState, u64)>>>,
+    seq: Arc<AtomicU64>,
 }
 
 impl RichPresence {
-    pub fn set_config(&mut self, cfg: &Config) {
-        self.enabled = cfg.rich_presence.enabled;
-        self.client_id = effective_client_id(cfg);
-        if self.client_id.is_none() {
-            *self.inner.lock().unwrap() = None;
-            *self.last.lock().unwrap() = None;
-        }
-    }
-
     pub fn new(cfg: &Config) -> Self {
+        let client_id = Arc::new(Mutex::new(effective_client_id(cfg)));
+        let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Option<PresenceState>)>();
+        let worker_client_id = client_id.clone();
+        std::thread::Builder::new()
+            .name("discord-rpc".into())
+            .spawn(move || {
+                let mut ipc: Option<DiscordIpc> = None;
+                let mut connected_id: Option<String> = None;
+                let mut last_sent: u64 = 0;
+                while let Some((seq, state)) = rx.blocking_recv() {
+                    // Ordered worker: never let a stale queued update overwrite
+                    // a newer activity.
+                    if seq < last_sent {
+                        continue;
+                    }
+                    let cid = worker_client_id.lock().unwrap().clone();
+                    let Some(cid) = cid else {
+                        if let Some(ipc) = ipc.as_mut() {
+                            let _ = send_clear(ipc);
+                        }
+                        ipc = None;
+                        connected_id = None;
+                        last_sent = seq;
+                        continue;
+                    };
+                    if connected_id.as_deref() != Some(&cid) {
+                        ipc = None;
+                        connected_id = None;
+                    }
+                    if ipc.is_none() {
+                        match DiscordIpc::connect(&cid) {
+                            Ok(c) => {
+                                ipc = Some(c);
+                                connected_id = Some(cid.clone());
+                            }
+                            Err(e) => {
+                                log::debug!("Discord IPC unavailable: {e}");
+                                last_sent = seq;
+                                continue;
+                            }
+                        }
+                    }
+                    let payload = activity_payload(state.as_ref());
+                    if let Err(e) = ipc.as_mut().unwrap().send(1, &payload) {
+                        log::debug!("Discord presence update failed, reconnecting: {e}");
+                        ipc = None;
+                        connected_id = None;
+                        if let Ok(mut c) = DiscordIpc::connect(&cid) {
+                            let _ = c.send(1, &payload);
+                            ipc = Some(c);
+                            connected_id = Some(cid);
+                        }
+                    }
+                    last_sent = seq;
+                }
+                if let Some(ipc) = ipc.as_mut() {
+                    let _ = send_clear(ipc);
+                }
+            })
+            .ok();
         Self {
-            inner: Arc::new(Mutex::new(None)),
-            client_id: effective_client_id(cfg),
+            tx,
+            client_id,
             enabled: cfg.rich_presence.enabled,
             last: Arc::new(Mutex::new(None)),
+            seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    /// Connect on a background thread (blocking pipe I/O) and send `SET_ACTIVITY`.
+    pub fn set_config(&mut self, cfg: &Config) {
+        self.enabled = cfg.rich_presence.enabled;
+        *self.client_id.lock().unwrap() = effective_client_id(cfg);
+        *self.last.lock().unwrap() = None;
+    }
+
+    /// Publish a presence snapshot. Dedups unchanged snapshots while still
+    /// resyncing whenever playback position shifts (pause/resume/seek).
     pub fn update(&self, state: PresenceState) {
         if !self.enabled {
             return;
         }
-        let Some(client_id) = self.client_id.clone() else {
-            return;
-        };
         let now = now_secs();
         {
             let mut last = self.last.lock().unwrap();
             if let Some((prev, at)) = last.as_ref() {
-                if *prev == state && now.saturating_sub(*at) < 30 {
+                let same_content = prev.title == state.title
+                    && prev.artist == state.artist
+                    && prev.album == state.album
+                    && prev.cover_url == state.cover_url
+                    && prev.playing == state.playing;
+                let timestamps_close = (prev.started_at - state.started_at).abs() <= 2
+                    && (prev.ends_at - state.ends_at).abs() <= 2;
+                // Discord advances its own clock between updates; only resend
+                // when content or timestamps actually changed (or keepalive).
+                if same_content && (timestamps_close || now.saturating_sub(*at) < 30) {
                     return;
                 }
             }
             *last = Some((state.clone(), now));
         }
-        let inner = self.inner.clone();
-        std::thread::spawn(move || {
-            let mut guard = inner.lock().unwrap();
-            if guard.is_none() {
-                match DiscordIpc::connect(&client_id) {
-                    Ok(ipc) => *guard = Some(ipc),
-                    Err(e) => {
-                        log::debug!("Discord IPC unavailable: {e}");
-                        return;
-                    }
-                }
-            }
-            let activity = build_activity(&state);
-            let payload = serde_json::json!({
-                "cmd": "SET_ACTIVITY",
-                "args": { "pid": std::process::id(), "activity": activity },
-                "nonce": now_secs().to_string()
-            });
-            if let Err(e) = guard.as_mut().unwrap().send(1, &payload) {
-                log::debug!("Discord presence update failed, reconnecting: {e}");
-                *guard = None;
-                if let Ok(mut ipc) = DiscordIpc::connect(&client_id) {
-                    let _ = ipc.send(1, &payload);
-                    *guard = Some(ipc);
-                }
-            }
-        });
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.tx.send((seq, Some(state)));
     }
 
     /// Clear the activity (e.g. on quit).
     pub fn clear(&self) {
-        if !self.enabled || self.client_id.is_none() {
+        if !self.enabled {
             return;
         }
-        let inner = self.inner.clone();
-        std::thread::spawn(move || {
-            let mut guard = inner.lock().unwrap();
-            if let Some(ipc) = guard.as_mut() {
-                let payload = serde_json::json!({
-                    "cmd": "SET_ACTIVITY",
-                    "args": { "pid": std::process::id(), "activity": null },
-                    "nonce": now_secs().to_string()
-                });
-                let _ = ipc.send(1, &payload);
-            }
-        });
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.tx.send((seq, None));
     }
+}
+
+fn activity_payload(state: Option<&PresenceState>) -> serde_json::Value {
+    serde_json::json!({
+        "cmd": "SET_ACTIVITY",
+        "args": {
+            "pid": std::process::id(),
+            "activity": state.map(build_activity)
+        },
+        "nonce": now_secs().to_string()
+    })
+}
+
+fn send_clear(ipc: &mut DiscordIpc) -> std::io::Result<()> {
+    ipc.send(1, &activity_payload(None))
 }
 
 fn build_activity(state: &PresenceState) -> serde_json::Value {
@@ -194,6 +245,12 @@ mod tests {
         let a = build_activity(&PresenceState::default());
         assert!(a.get("assets").is_none());
     }
+
+    #[test]
+    fn clear_payload_uses_null_activity() {
+        let p = activity_payload(None);
+        assert_eq!(p["args"]["activity"], serde_json::Value::Null);
+    }
 }
 
 fn now_secs() -> u64 {
@@ -228,9 +285,20 @@ impl DiscordIpc {
                     }
                     let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
                     let mut body = vec![0u8; len.min(1 << 20)];
-                    let _ = ipc.stream.read_exact(&mut body);
-                    if header[0..4] == 2u32.to_le_bytes() {
-                        last_err = Some(std::io::Error::other("Discord rejected handshake"));
+                    if let Err(e) = ipc.stream.read_exact(&mut body) {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    let reply: serde_json::Value = serde_json::from_slice(&body)
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    if reply.get("cmd").and_then(|c| c.as_str()) == Some("CLOSE") {
+                        last_err = Some(std::io::Error::other(
+                            reply
+                                .pointer("/data/message")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("handshake closed")
+                                .to_string(),
+                        ));
                         continue;
                     }
                     return Ok(ipc);
@@ -242,47 +310,42 @@ impl DiscordIpc {
     }
 
     #[cfg(windows)]
-    fn open_pipe(index: u8) -> std::io::Result<std::fs::File> {
+    fn open_pipe(i: u32) -> std::io::Result<std::fs::File> {
+        use std::os::windows::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(format!(r"\\.\pipe\discord-ipc-{index}"))
+            .share_mode(3)
+            .open(format!(r"\\.\pipe\discord-ipc-{i}"))
     }
 
     #[cfg(not(windows))]
-    fn open_pipe(index: u8) -> std::io::Result<std::fs::File> {
-        use std::os::unix::net::UnixStream;
-        let mut dirs = Vec::new();
-        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-            dirs.push(std::path::PathBuf::from(xdg));
-        }
-        if let Ok(uid) = std::env::var("UID") {
-            dirs.push(std::path::PathBuf::from(format!("/run/user/{uid}")));
-        }
-        dirs.push(std::path::PathBuf::from("/tmp"));
-        if let Ok(home) = std::env::var("HOME") {
-            dirs.push(std::path::PathBuf::from(home).join(".config"));
-        }
-        for dir in dirs {
-            let path = dir.join(format!("discord-ipc-{index}"));
-            if let Ok(stream) = UnixStream::connect(&path) {
-                return Ok(std::fs::File::from(std::os::fd::OwnedFd::from(stream)));
+    fn open_pipe(i: u32) -> std::io::Result<std::fs::File> {
+        let dir = std::env::var("XDG_RUNTIME_DIR")
+            .or_else(|_| std::env::var("TMPDIR"))
+            .unwrap_or_else(|_| "/tmp".to_string());
+        let candidates = [
+            format!("{dir}/discord-ipc-{i}"),
+            format!("/tmp/discord-ipc-{i}"),
+        ];
+        let mut last = None;
+        for path in candidates {
+            match std::os::unix::net::UnixStream::connect(&path) {
+                Ok(stream) => return Ok(stream.into()),
+                Err(e) => last = Some(e),
             }
         }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "discord-ipc socket not found",
-        ))
+        Err(last.unwrap_or_else(|| std::io::Error::other("no unix socket")))
     }
 
-    fn send(&mut self, opcode: u32, payload: &serde_json::Value) -> std::io::Result<()> {
+    fn send(&mut self, op: u32, payload: &serde_json::Value) -> std::io::Result<()> {
         let body = serde_json::to_vec(payload)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let mut frame = Vec::with_capacity(8 + body.len());
-        frame.extend_from_slice(&opcode.to_le_bytes());
-        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        frame.extend_from_slice(&body);
+        let mut frame = [0u8; 8];
+        frame[0..4].copy_from_slice(&op.to_le_bytes());
+        frame[4..8].copy_from_slice(&(body.len() as u32).to_le_bytes());
         self.stream.write_all(&frame)?;
+        self.stream.write_all(&body)?;
         self.stream.flush()
     }
 }
