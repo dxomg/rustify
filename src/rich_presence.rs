@@ -68,6 +68,7 @@ impl RichPresence {
                 let mut ipc: Option<DiscordIpc> = None;
                 let mut connected_id: Option<String> = None;
                 let mut last_sent: u64 = 0;
+                let mut published_once = false;
                 while let Some((seq, state)) = rx.blocking_recv() {
                     // Ordered worker: never let a stale queued update overwrite
                     // a newer activity.
@@ -119,7 +120,12 @@ impl RichPresence {
                             }
                         }
                     } else {
-                        log::debug!("Discord presence published seq={seq}");
+                        if !published_once {
+                            log::info!("Discord presence published seq={seq}");
+                            published_once = true;
+                        } else {
+                            log::debug!("Discord presence published seq={seq}");
+                        }
                     }
                     last_sent = seq;
                 }
@@ -359,25 +365,6 @@ impl DiscordIpc {
                                 .to_string(),
                         ));
                         continue;
-                    }
-                    // Discord's named pipes are message-mode: a single WriteFile
-                    // must contain the whole frame, and PIPE_NOWAIT prevents a
-                    // stalled Discord client from blocking the presence worker
-                    // forever (which would freeze all future updates).
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::io::AsRawHandle;
-                        use windows::Win32::Foundation::HANDLE;
-                        use windows::Win32::System::Pipes::{SetNamedPipeHandleState, PIPE_NOWAIT};
-                        let mut mode = PIPE_NOWAIT;
-                        unsafe {
-                            let _ = SetNamedPipeHandleState(
-                                HANDLE(ipc.stream.as_raw_handle()),
-                                Some(&mut mode),
-                                None,
-                                None,
-                            );
-                        }
                     }
                     return Ok(ipc);
                 }

@@ -24,10 +24,13 @@ impl Log for FileLogger {
         // Keep DEBUG for rustify's own timeline logs (binary crate modules are
         // named `rich_presence`, `http_stream`, ... without a crate prefix),
         // but avoid noisy DEBUG traces from external crates.
-        // Binary crate modules have simple targets (`rich_presence`,
-        // `http_stream`, ...), whereas external crates use `crate::module`.
+        // Allow DEBUG from rustify's own modules whether the target is
+        // `rustify::rich_presence` or plain `rich_presence`; external crates
+        // (`reqwest::client`, `librespot_core::session`, ...) stay at INFO.
+        let target = metadata.target();
         metadata.level() <= Level::Info
-            || (metadata.level() == Level::Debug && !metadata.target().contains("::"))
+            || (metadata.level() == Level::Debug
+                && (target.starts_with("rustify") || !target.contains("::")))
     }
 
     fn log(&self, record: &Record) {
@@ -97,4 +100,28 @@ pub fn init() {
         log::set_max_level(LevelFilter::Debug);
     }
     log::info!("rustify started; logging to {}", path.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use log::MetadataBuilder;
+
+    #[test]
+    fn debug_enabled_only_for_rustify_modules() {
+        let path = std::env::temp_dir().join(format!("rustify-log-test-{}", crate::cache::now_secs()));
+        let logger = FileLogger {
+            file: OpenOptions::new().create(true).append(true).open(&path).unwrap().into(),
+            stderr: false,
+        };
+        let debug = |target| {
+            logger.enabled(&MetadataBuilder::new().level(Level::Debug).target(target).build())
+        };
+        assert!(debug("rustify::rich_presence"));
+        assert!(debug("rich_presence"));
+        assert!(!debug("reqwest::client"));
+        assert!(!debug("symphonia_bundle_mp3::demuxer"));
+        assert!(logger.enabled(&MetadataBuilder::new().level(Level::Warn).target("reqwest::client").build()));
+        let _ = fs::remove_file(path);
+    }
 }
