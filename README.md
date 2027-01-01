@@ -375,6 +375,10 @@ defaults. Example:
   at the exact cached byte offset (appending to `.part` so the full song becomes
   cached) — no waiting on the proxy and no audible restart. If the resolved
   format differs, the stale prefix is discarded and the song streams fresh.
+- **Last played / resume**: the last track and its playback position are saved
+  to `<config>/last_played.json` every ~2 seconds and on track change, stop, or
+  quit. On launch rustify automatically resumes that song from its saved
+  position (finished songs restart from 0).
 - The cache is capped by `cache.max_songs_mb` (default `512` MB; set `0` to
   disable) with least-recently-used eviction of both finished and partial files.
   Change it in **Settings → Cache → Song cache limit** (e.g. `512MB`, `1.5GB`,

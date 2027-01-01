@@ -57,6 +57,8 @@ struct Inner {
     /// Active cache ticket, finalized synchronously in `stop()` so a restarted
     /// track immediately sees its freshly downloaded prefix.
     ticket: Arc<Mutex<Option<CacheTicket>>>,
+    /// One-shot position to seek to when the next track starts (resume).
+    resume_at: Mutex<Duration>,
 }
 
 /// Non-blocking, controllable audio-only player.
@@ -79,6 +81,7 @@ impl AudioPlayer {
                 sink: Mutex::new(None),
                 stream_error: Arc::new(AtomicBool::new(false)),
                 ticket: Arc::new(Mutex::new(None)),
+                resume_at: Mutex::new(Duration::ZERO),
             }),
         }
     }
@@ -131,6 +134,22 @@ impl AudioPlayer {
 
     pub fn last_error(&self) -> Option<String> {
         self.inner.error.lock().ok().and_then(|mut e| e.take())
+    }
+
+    /// Seek to `pos` once when the next track starts (used to resume playback).
+    pub fn set_resume_position(&self, pos: Duration) {
+        if let Ok(mut slot) = self.inner.resume_at.lock() {
+            *slot = pos;
+        }
+    }
+
+    fn take_resume_position(&self) -> Duration {
+        self.inner
+            .resume_at
+            .lock()
+            .ok()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or(Duration::ZERO)
     }
 
     pub fn toggle_pause(&self) {
@@ -696,6 +715,14 @@ fn reopen_input(
 /// `snd_pcm_avail_delay` EIO errors on dmix/PipeWire/PulseAudio) and a custom
 /// error callback that signals recovery instead of printing to stderr.
 impl Inner {
+    fn take_resume_position(&self) -> Duration {
+        self.resume_at
+            .lock()
+            .ok()
+            .map(|mut slot| std::mem::take(&mut *slot))
+            .unwrap_or(Duration::ZERO)
+    }
+
     /// Open the default output device with a generous buffer (avoids ALSA xrun /
     /// `snd_pcm_avail_delay` EIO errors) and a custom error callback that
     /// signals recovery instead of printing to stderr.
@@ -747,7 +774,7 @@ fn play_inner(
     if sink_guard.is_none() {
         *sink_guard = Some(inner.open_sink()?);
     }
-    let mut resume_at = Duration::ZERO;
+    let mut resume_at = inner.take_resume_position();
     let mut last_err = String::new();
     for attempt in 0..4 {
         if !current() {

@@ -6,6 +6,7 @@ mod file_log;
 mod http_stream;
 mod icons;
 mod lyrics;
+mod last_played;
 mod mpris;
 mod opus_webm;
 mod pcm_prefetch;

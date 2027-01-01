@@ -347,6 +347,8 @@ struct App {
     /// (unix seconds, Instant, player position) anchoring Discord timestamps.
     /// Stable during continuous playback; cleared on seek/pause/track change.
     presence_anchor: Option<(i64, std::time::Instant, Duration)>,
+    /// Last position written to `last_played.json` (throttles tick saves).
+    last_saved_pos_ms: u64,
     rects: LayoutRects,
 }
 
@@ -455,6 +457,7 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         picker_track: None,
         lyrics: None,
         presence_anchor: None,
+        last_saved_pos_ms: 0,
         rects: LayoutRects::default(),
     };
     log::info!(
@@ -477,6 +480,28 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         }
     });
 
+    if let Some(last) = crate::last_played::load() {
+        let pos = Duration::from_millis(
+            last.position_ms.min(last.track.duration_ms.max(0) as u64),
+        );
+        app.queue = vec![last.track.clone()];
+        app.queue_index = Some(0);
+        app.now_playing = Some(last.track.clone());
+        app.player.set_resume_position(pos);
+        app.play_current(tx.clone());
+        app.status = format!(
+            "Resuming {} at {:02}:{:02}…",
+            last.track.name,
+            pos.as_secs() / 60,
+            pos.as_secs() % 60
+        );
+        log::info!(
+            "resuming last played '{}' at {}ms",
+            last.track.name,
+            pos.as_millis()
+        );
+    }
+
     while let Some(msg) = rx.recv().await {
         app.handle(msg, &tx);
         if app.should_quit {
@@ -484,6 +509,7 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         }
         terminal.draw(|f| draw(f, &mut app))?;
     }
+    app.save_playback_state(true);
     app.player.stop();
     app.rich_presence.clear();
     Ok(())
@@ -1233,6 +1259,10 @@ impl App {
             self.cfg.source,
             self.cfg.audio_quality
         );
+        // Preserve the outgoing track's position before switching songs.
+        if !self.player.is_done() {
+            self.save_playback_state(true);
+        }
         self.status = format!("Resolving audio for {}…", track.name);
         self.resolving = true;
         self.now_playing = Some(track.clone());
@@ -1500,7 +1530,23 @@ impl App {
         });
     }
 
+    /// Persist the current track and position for resume across restarts.
+    /// `force` writes even when the position has barely moved (on track change
+    /// or quit); ticks throttle to one write per ~2s of playback.
+    fn save_playback_state(&mut self, force: bool) {
+        let Some(track) = self.now_playing.clone() else {
+            return;
+        };
+        let pos_ms = self.player.position().as_millis() as u64;
+        if !force && pos_ms.abs_diff(self.last_saved_pos_ms) < 2000 {
+            return;
+        }
+        crate::last_played::save(&track, Duration::from_millis(pos_ms));
+        self.last_saved_pos_ms = pos_ms;
+    }
+
     fn stop_playback(&mut self) {
+        self.save_playback_state(true);
         self.play_request_id = self.play_request_id.wrapping_add(1);
         self.player.stop();
         self.resolving = false;
@@ -2085,6 +2131,7 @@ impl App {
             Msg::Media(cmd) => self.handle_media_command(cmd, tx.clone()),
             Msg::Tick => {
                 self.publish_media();
+                self.save_playback_state(false);
                 if let Some(err) = self.player.last_error() {
                     log::warn!("playback error: {err}");
                     if self.retry_req_id != self.play_request_id {
