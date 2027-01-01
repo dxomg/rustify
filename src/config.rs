@@ -82,6 +82,7 @@ impl AudioQuality {
     /// supported through our WebM/Opus decoder and is often the highest
     /// bitrate option on YouTube Music, while m4a/AAC is preferred at lower
     /// quality tiers for broader compatibility.
+    #[allow(dead_code)]
     pub fn ytdlp_format(self) -> &'static str {
         match self {
             // `worstaudio[acodec!=none]` picks YouTube's HE-AAC (mp4a.40.5)

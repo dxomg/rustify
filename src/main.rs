@@ -15,6 +15,7 @@ mod spotify;
 mod theme;
 mod tui;
 mod visualizer;
+mod yt_proxy;
 
 use clap::{Parser, Subcommand};
 use thiserror::Error;

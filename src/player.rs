@@ -241,7 +241,7 @@ impl Source for Prefixed {
 
 /// Create a decoder for `source` (WebM/Opus or anything Symphonia supports),
 /// optionally mirroring the stream into the song cache.
-fn open_decoder(
+pub(crate) fn open_decoder(
     source: &AudioSource,
     cache_key: Option<String>,
 ) -> Result<(Box<dyn Source<Item = f32> + Send>, Option<CacheTicket>), PlayerError> {

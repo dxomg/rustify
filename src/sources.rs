@@ -38,10 +38,13 @@ pub enum SourceError {
     Io(#[from] std::io::Error),
     #[error("config error: {0}")]
     Config(#[from] crate::config::ConfigError),
+    #[allow(dead_code)]
     #[error("yt-dlp failed to start ({binary}): {err}")]
     YtdlpSpawn { binary: String, err: std::io::Error },
+    #[allow(dead_code)]
     #[error("could not download yt-dlp automatically: {0}")]
     YtdlpInstall(String),
+    #[allow(dead_code)]
     #[error("yt-dlp exited with status {status}: {stderr}")]
     YtdlpFailed { status: String, stderr: String },
     #[error("no matching Deezer track found for {0}")]
@@ -89,17 +92,6 @@ pub struct DeezerTrack {
 #[derive(Debug, Deserialize, Clone)]
 pub struct DeezerArtist {
     pub name: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct YtdlpInfo {
-    url: String,
-    #[serde(default)]
-    ext: Option<String>,
-    #[serde(default)]
-    acodec: Option<String>,
-    #[serde(default)]
-    http_headers: Option<std::collections::HashMap<String, String>>,
 }
 
 /// Search Deezer's public API and return candidates ranked against Spotify
@@ -501,6 +493,7 @@ async fn deezer_preview(
 
 /// Resolve the yt-dlp binary: use the configured override, or automatically
 /// download and refresh a standalone binary in rustify's config directory.
+#[allow(dead_code)]
 pub async fn ytdlp_binary(cfg: &Config) -> Result<PathBuf, SourceError> {
     if let Some(override_bin) = &cfg.ytdlp_binary {
         return Ok(PathBuf::from(override_bin));
@@ -565,90 +558,14 @@ pub async fn ytdlp_binary(cfg: &Config) -> Result<PathBuf, SourceError> {
     Ok(path)
 }
 
-/// Container extensions rustify can decode. WebM is handled via our
-/// Symphonia MKV + pure-Rust Opus decoder (`opus_webm`).
-const DECODABLE_EXTS: &[&str] = &[
-    "m4a", "mp4", "m4b", "mp3", "ogg", "opus", "flac", "wav", "aac", "aiff", "aif", "webm",
-];
-const SAFE_YTDLP_FORMAT: &str = "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio[ext=m4a]";
-
-async fn run_ytdlp(binary: &std::path::Path, query: &str, format: &str) -> Result<YtdlpInfo, SourceError> {
-    let output = tokio::process::Command::new(binary)
-        .args(["--no-playlist", "--no-warnings", "-f", format, "-j", query])
-        .output()
+async fn ytm(
+    client: &reqwest::Client,
+    track: &TrackInfo,
+    cfg: &Config,
+) -> Result<AudioSource, SourceError> {
+    crate::yt_proxy::resolve(client, track, cfg.audio_quality)
         .await
-        .map_err(|err| SourceError::YtdlpSpawn {
-            binary: binary.display().to_string(),
-            err,
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let hint = if stderr.contains("429") || stderr.to_ascii_lowercase().contains("rate limit") {
-            " (YouTube rate limit — wait a bit or configure yt-dlp cookies)"
-        } else {
-            ""
-        };
-        return Err(SourceError::YtdlpFailed {
-            status: output.status.to_string(),
-            stderr: format!("{stderr}{hint}"),
-        });
-    }
-    Ok(serde_json::from_slice(&output.stdout)?)
-}
-
-async fn ytm(track: &TrackInfo, cfg: &Config) -> Result<AudioSource, SourceError> {
-    let binary = ytdlp_binary(cfg).await?;
-    let artist = track.artists.first().cloned().unwrap_or_default();
-    let query = format!("{}:{artist} - {}", cfg.ytm_search_prefix, track.name);
-    let format = cfg
-        .ytdlp_format
-        .clone()
-        .unwrap_or_else(|| cfg.audio_quality.ytdlp_format().to_string());
-    let mut info = run_ytdlp(&binary, &query, &format).await?;
-    // If a custom format yielded an unusable container (e.g. mhtml), retry
-    // with an MP4/AAC-only selector.
-    let decodable = info
-        .ext
-        .as_deref()
-        .is_some_and(|e| DECODABLE_EXTS.contains(&e.to_ascii_lowercase().as_str()));
-    if !decodable {
-        log::warn!(
-            "yt-dlp returned unsupported container {:?}; retrying with {}",
-            info.ext,
-            SAFE_YTDLP_FORMAT
-        );
-        info = run_ytdlp(&binary, &query, SAFE_YTDLP_FORMAT).await?;
-        let still_bad = info
-            .ext
-            .as_deref()
-            .is_some_and(|e| !DECODABLE_EXTS.contains(&e.to_ascii_lowercase().as_str()));
-        if still_bad {
-            return Err(SourceError::YtdlpFailed {
-                status: "unsupported audio format".into(),
-                stderr: format!(
-                    "yt-dlp returned {}.{} which cannot be decoded; set audio_quality to high or a custom ytdlp_format that selects m4a/mp3",
-                    info.ext.as_deref().unwrap_or("?"),
-                    info.acodec.as_deref().unwrap_or("?")
-                ),
-            });
-        }
-    }
-    let headers = info
-        .http_headers
-        .map(|h| h.into_iter().collect())
-        .unwrap_or_default();
-    let label = match info.ext.as_deref() {
-        Some(ext) => format!("YouTube Music audio ({ext})"),
-        None => "YouTube Music audio".to_string(),
-    };
-    Ok(AudioSource {
-        url: info.url,
-        headers,
-        via: Source::Ytm,
-        label,
-        deezer_id: None,
-        cached_path: None,
-    })
+        .map_err(SourceError::NoSource)
 }
 
 /// Resolve a playable audio URL for a Spotify track using the chosen source strategy.
@@ -682,7 +599,7 @@ pub async fn resolve(
                 Err(e) => errors.push(format!("Deezer preview: {e}")),
             }
         }
-        Source::Ytm => match ytm(track, cfg).await {
+        Source::Ytm => match ytm(client, track, cfg).await {
             Ok(s) => return Ok(s),
             Err(e) => errors.push(format!("YouTube Music: {e}")),
         },
@@ -703,7 +620,7 @@ pub async fn resolve(
                     Err(e) => errors.push(format!("Deezer full: {e}")),
                 }
             }
-            match ytm(track, cfg).await {
+            match ytm(client, track, cfg).await {
                 Ok(s) => return Ok(s),
                 Err(e) => errors.push(format!("YouTube Music: {e}")),
             }

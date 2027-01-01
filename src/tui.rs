@@ -448,11 +448,10 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         rects: LayoutRects::default(),
     };
     app.load_playlists(tx.clone());
-    let warm_cfg = app.cfg.clone();
+    let warm_http = app.http.clone();
     tokio::spawn(async move {
-        if let Err(err) = sources::ytdlp_binary(&warm_cfg).await {
-            log::warn!("yt-dlp auto-setup failed: {err}");
-        }
+        let count = crate::yt_proxy::warm_up(&warm_http).await;
+        log::info!("discovered {count} public YouTube proxy instances");
     });
 
     while let Some(msg) = rx.recv().await {

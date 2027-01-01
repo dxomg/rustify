@@ -10,7 +10,7 @@ Inspired by [librespot](https://github.com/librespot-org/librespot), [echo-deeze
 Spotify (librespot-oauth PKCE + librespot spclient) ──► title / artist / album / ISRC / playlists / Liked Songs / search
                               │
                               ├─► Deezer official API ──► 30s preview MP3 (or your own full-track endpoint)
-                              └─► yt-dlp (YouTube Music) ──► full-length audio-only stream
+                              └─► public Invidious / Piped proxies ──► full-length audio-only stream
                                         │
                                         ▼
                                  rodio (audio output)
@@ -25,7 +25,7 @@ non-Premium accounts (this client never plays Spotify audio).
 ## Requirements
 
 - **Spotify account** (Free or Premium).
-- **No external tools to install** — rustify automatically downloads a standalone `yt-dlp` binary on first run into its config directory (`<config>/bin/yt-dlp.exe` on Windows, `<config>/bin/yt-dlp` on Unix) and refreshes it every 14 days. Depending on your region you may still need to supply YouTube cookies via yt-dlp's config (e.g. `%APPDATA%\yt-dlp\cookies.txt`).
+- **No external tools to install** — YouTube Music audio is streamed through **public Invidious and Piped proxy instances** discovered automatically from their public registries; rustify never connects directly to youtube.com or googlevideo.com for audio. The best recently working proxies are remembered in `<config>/yt_proxies.json`.
 - Rust toolchain (1.85+). On Windows, either MSVC Build Tools or the GNU toolchain plus MinGW `dlltool.exe`.
 
 ## Build
@@ -172,10 +172,10 @@ Every key above (except the built-in `j`/`k` aliases) can be rebound in the
 | Click anywhere | Close the help overlay or lyrics view |
 
 Source strategies:
-- `auto` (default): dzmedia full-track proxy → your configured Deezer full-track endpoint → yt-dlp (YouTube Music) → official Deezer 30s preview.
+- `auto` (default): dzmedia full-track proxy → your configured Deezer full-track endpoint → public YouTube Music proxies → official Deezer 30s preview.
 - `deezer`: dzmedia full-track proxy → your configured Deezer full-track endpoint → official Deezer 30s preview.
-- `ytm`: YouTube Music via yt-dlp only.
-- `preview`: official Deezer 30s preview only (no yt-dlp or dzmedia needed).
+- `ytm`: YouTube Music via public Invidious/Piped proxies only (no direct YouTube connection).
+- `preview`: official Deezer 30s preview only (no proxies or dzmedia needed).
 
 ## Optional: full-length Deezer audio
 
@@ -209,19 +209,20 @@ The endpoint should return either a JSON object with a `"url"` (or `"stream_url"
 
 Set `"audio_quality": "low" | "medium" | "high" | "best"` in `config.json`, or press `Q` in the TUI to cycle it (saved automatically):
 
-| Quality | YouTube Music (yt-dlp format) | dzmedia formats | `{quality}` hint |
+| Quality | YouTube Music (proxied stream) | dzmedia formats | `{quality}` hint |
 | --- | --- | --- | --- |
-| `low` | `worstaudio[acodec!=none]/worstaudio` | `MP3_64` | `128` |
-| `medium` | `bestaudio[abr<=130]/bestaudio[ext=m4a]/bestaudio` | `MP3_128` | `320` |
-| `high` (default) | `bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio` | `MP3_320`, `MP3_256` | `320` |
-| `best` | `bestaudio/bestaudio[ext=m4a]` (often Opus/WebM) | `FLAC`, `MP3_320`, `MP3_256` | `flac` |
+| `low` | lowest decodable ~48–84 kbps (Opus/WebM or AAC-LC) | `MP3_64` | `128` |
+| `medium` | ≤ ~140 kbps (AAC-LC/Opus) | `MP3_128` | `320` |
+| `high` (default) | ~110–190 kbps (AAC-LC/Opus) | `MP3_320`, `MP3_256` | `320` |
+| `best` | highest bitrate (often Opus/WebM ~160–208 kbps) | `FLAC`, `MP3_320`, `MP3_256` | `flac` |
 
-YouTube Music's high-bitrate Opus/WebM audio is played natively via Symphonia's
-Matroska demuxer + the pure-Rust `opus-decoder` crate (no ffmpeg required).
+YouTube Music's Opus/WebM audio is played natively via Symphonia's Matroska
+demuxer + the pure-Rust `opus-decoder` crate; AAC-LC m4a uses Symphonia's AAC
+decoder. HE-AAC (`mp4a.40.5`) is explicitly skipped because it decodes to silence.
 
-Deezer's official API always returns its fixed 30-second preview; quality settings apply to YouTube Music, dzmedia, and a configured Deezer full-track endpoint. Set `"ytdlp_format": "<yt-dlp -f selector>"` in `config.json` to override the selector completely.
+Deezer's official API always returns its fixed 30-second preview; quality settings apply to YouTube Music, dzmedia, and a configured Deezer full-track endpoint.
 
-Other `config.json` keys: `spotify_client_id`, `oauth_port` (default `8989`), `ytdlp_binary` (optional: set to `yt-dlp` to use one on `PATH`, or an absolute path to your own binary; when `null`, rustify manages its own download), `ytm_search_prefix` (default `ytsearch1`, try `ytmusicsearch1` for YouTube Music-specific search), `dzmedia_url` (default `https://lufts-dzmedia.fly.dev`; set `null` to disable), `volume` (`0.0`–`1.0`).
+Other `config.json` keys: `spotify_client_id`, `oauth_port` (default `8989`), `dzmedia_url` (default `https://lufts-dzmedia.fly.dev`; set `null` to disable), `volume` (`0.0`–`1.0`). Legacy `ytdlp_binary`, `ytdlp_format`, and `ytm_search_prefix` keys are ignored.
 
 ## Synced lyrics & visualizer
 
@@ -290,7 +291,7 @@ is applied live and saved to `config.json` automatically.
 | --- | --- |
 | Theme | 8 presets (`default`, `dracula`, `nord`, `gruvbox`, `tokyo-night`, `solarized`, `rose-pine`, `monochrome`) plus per-slot `#rrggbb` overrides (`accent`, `highlight`, `info`, `fg`, `muted`, `dim`, `error`, `bar_bg`) and reset |
 | Lyrics | Enable/disable, font, line style, case, whole-line mode, source label, context lines, sync offset, provider order |
-| Audio | Default source, audio quality, volume, auto-advance, dzmedia URL, yt-dlp format, YTM search prefix, stream headroom (MB) |
+| Audio | Default source, audio quality, volume, auto-advance, dzmedia URL, legacy yt-dlp format / YTM search prefix, stream headroom (MB) |
 | UI | Main area width percentage (`40`–`85`), mouse support, status bar, help hint, Spotify recommendations on/off |
 | Cache | Song cache limit (`512 MB` default; accepts `MB`/`GB`, `0` = off), metadata TTL hours, clear song/metadata caches |
 | Integrations | Discord Rich Presence on/off and Discord application client ID |
@@ -311,7 +312,7 @@ defaults. Example:
 ## Rate limits (429)
 
 - **Deezer public API**: search responses are cached in memory for the session, and HTTP 429 / `Quota limit exceeded` responses are retried with backoff. Press `r` to switch to `ytm` or `preview` if Deezer throttles your IP.
-- **YouTube Music (managed yt-dlp)**: a 429 from YouTube is reported with a hint to wait or configure yt-dlp cookies. `auto` mode still falls back to Deezer previews. Delete `<config>/bin/yt-dlp(.exe)` to force an immediate re-download.
+- **YouTube Music (public proxies)**: rustify discovers instances from `api.invidious.io`, TeamPiped's public-instances list, and `jayxdcode/piped-instances`, tries up to ~25 of them per track, verifies the audio URL with a small range request, and remembers working instances in `<config>/yt_proxies.json`. If all proxies are temporarily down, `auto` mode falls back to Deezer previews.
 - Run with `RUST_LOG=warn` to see which service returned the 429.
 
 ## Media keys, MPRIS & Discord Rich Presence
@@ -352,8 +353,8 @@ defaults. Example:
 
 - Audio is **streamed**, not downloaded in full: `HttpStream` reads chunks on demand via HTTP, resumes dropped connections with Range requests, and keeps at most ~8 MB buffered for seeking (click/drag the progress bar uses HTTP Range). Full-length Deezer streams (from `dzmedia_url`) are `BF_CBC_STRIPE`-encrypted — `HttpStream` derives the per-track Blowfish key from the Deezer track ID and decrypts encrypted 2048-byte stripes transparently as they're read, aligning all Range requests to stripe boundaries.
 - Spotify audio is never downloaded or decrypted; librespot is used only for authentication and metadata.
-- Audio streams from YouTube Music typically expire after a few hours; `rustify` resolves a fresh URL right before each track plays.
-- yt-dlp's `http_headers` (User-Agent / Referer) are forwarded when downloading the resolved audio stream.
+- Audio streams from YouTube Music proxies expire after a few hours; `rustify` resolves a fresh proxied URL right before each track plays.
+- The proxy's `User-Agent`, `Referer`, and `Origin` headers are forwarded for every audio request (including HTTP Range seeks), which public Invidious `/videoplayback` endpoints require.
 - If librespot's connection drops (`Connection to server closed.`), rustify
   reconnects transparently using cached credentials on the next Spotify request
   (and retries explicitly after connection errors in the TUI).
