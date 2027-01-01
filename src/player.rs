@@ -15,6 +15,7 @@ use crate::{
     cache::{self, CacheTicket},
     http_stream::HttpStream,
     opus_webm::WebmOpusSource,
+    pcm_prefetch::PcmSource,
     sources::AudioSource,
     visualizer::{AudioTap, Spectrum},
 };
@@ -313,10 +314,11 @@ fn play_inner(
             }
             return Ok(());
         }
-        let playable: Box<dyn Source<Item = f32> + Send> = Box::new(AudioTap::new(
-            decoder,
-            inner.spectrum.clone(),
-        ));
+        // Decode/analyze on a background thread so the OS audio callback only
+        // reads ready PCM from memory, eliminating startup and mid-song stutter.
+        let tapped = AudioTap::new(decoder, inner.spectrum.clone());
+        let playable: Box<dyn Source<Item = f32> + Send> =
+            Box::new(PcmSource::spawn(Box::new(tapped)));
         let player = Player::connect_new(sink_guard.as_ref().unwrap().mixer());
         player.set_volume(inner.volume_milli.load(Ordering::Relaxed) as f32 / 1000.0);
         if inner.paused.load(Ordering::SeqCst) {

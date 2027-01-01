@@ -361,6 +361,11 @@ defaults. Example:
   (default **16 MB**, adjustable in **Settings → Audio → Stream headroom**) of
   audio buffered ahead of the playhead, so brief network drops don't interrupt
   playback. Dropped connections resume via HTTP Range with backoff.
+- **Glitch-free start**: `HttpStream::open` pre-buffers ~1 MB of raw audio before
+  a track starts, and a separate PCM prefetch thread decodes and analyzes audio
+  (spectrum + cache writes) ahead of playback with a 1 s preroll and 3 s decoded
+  cushion. The OS audio callback only pops ready PCM samples from memory, so
+  decoding, decryption, network reads, or disk writes never block it.
 - **Linux ALSA**: output uses an 8192-frame buffer and logs stream errors via
   `RUST_LOG=warn` instead of printing raw stderr. If the default ALSA device
   suspends or hits an xrun (`snd_pcm_avail_delay ... I/O error (5)`), rustify

@@ -6,6 +6,7 @@ mod icons;
 mod lyrics;
 mod mpris;
 mod opus_webm;
+mod pcm_prefetch;
 mod player;
 mod rich_presence;
 mod settings_ui;

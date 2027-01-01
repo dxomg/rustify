@@ -289,7 +289,8 @@ impl CacheTicket {
 /// stopping before EOF discards the temp file.
 pub struct CachedReader<R: Read + Seek> {
     inner: R,
-    writer: Option<fs::File>,
+    writer: Option<io::BufWriter<fs::File>>,
+    written: u64,
     pos: u64,
     ok: Arc<AtomicBool>,
     complete: Arc<AtomicBool>,
@@ -309,7 +310,8 @@ impl<R: Read + Seek> CachedReader<R> {
         Ok((
             Self {
                 inner,
-                writer: Some(writer),
+                writer: Some(io::BufWriter::with_capacity(64 * 1024, writer)),
+                written: 0,
                 pos: 0,
                 ok,
                 complete,
@@ -324,15 +326,17 @@ impl<R: Read + Seek> Read for CachedReader<R> {
         let start = self.pos;
         let n = self.inner.read(buf)?;
         if n == 0 {
+            if let Some(writer) = self.writer.as_mut() {
+                let _ = writer.flush();
+            }
             self.complete.store(true, Ordering::SeqCst);
         }
         if n > 0 {
             if let Some(writer) = &mut self.writer {
                 // The writer follows sequential reads; any deviation aborts caching.
-                if writer.stream_position().unwrap_or(u64::MAX) == start
-                    && writer.write_all(&buf[..n]).is_ok()
-                {
-                    // ok
+                // Buffered writes avoid a disk syscall on every decoder read.
+                if self.written == start && writer.write_all(&buf[..n]).is_ok() {
+                    self.written += n as u64;
                 } else {
                     self.writer.take();
                     self.ok.store(false, Ordering::SeqCst);
