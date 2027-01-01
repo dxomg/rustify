@@ -156,7 +156,9 @@ impl WebmOpusSource {
                     return false;
                 }
                 Err(err) => {
-                    log::warn!("webm demux ended: {err}");
+                    // Truncated cached prefixes normally end with an EOF /
+                    // "past master element" error when the handoff is reached.
+                    log::debug!("webm demux ended: {err}");
                     self.done = true;
                     return false;
                 }

@@ -373,6 +373,13 @@ defaults. Example:
   Change it in **Settings → Cache → Song cache limit** (e.g. `512MB`, `1.5GB`,
   `2GB`, or `0`).
 
+## Diagnostics
+
+rustify always writes a timestamped log to `<config>/rustify.log` (rotated to
+`rustify.log.old` at 2 MB). It records startup, source/quality changes, cache
+hits and partial-cache handoffs, proxy selection, HTTP/decoder timings, and
+playback errors. Set `RUST_LOG=1` to also mirror logs to stderr.
+
 ## Notes
 
 - Audio is **streamed**, not downloaded in full: `HttpStream` reads chunks on demand via HTTP, resumes dropped connections with Range requests, and keeps at most ~8 MB buffered for seeking (click/drag the progress bar uses HTTP Range). Full-length Deezer streams (from `dzmedia_url`) are `BF_CBC_STRIPE`-encrypted — `HttpStream` derives the per-track Blowfish key from the Deezer track ID and decrypts encrypted 2048-byte stripes transparently as they're read, aligning all Range requests to stripe boundaries.

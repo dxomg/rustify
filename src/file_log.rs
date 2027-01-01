@@ -31,6 +31,11 @@ impl Log for FileLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
+        // Symphonia's MP3 demuxer emits hundreds of "skipping junk" warnings
+        // when probing a truncated/non-MP3 stream; they drown out the timeline.
+        if record.target().contains("symphonia-bundle-mp3") {
+            return;
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();

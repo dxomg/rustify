@@ -327,6 +327,9 @@ struct App {
     queue: Vec<TrackInfo>,
     queue_index: Option<usize>,
     play_request_id: u64,
+    /// Auto-re-resolve a failed playback with a fresh proxy URL.
+    retry_req_id: u64,
+    retry_count: u8,
     now_playing: Option<TrackInfo>,
     audio_label: String,
     status: String,
@@ -432,6 +435,8 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         queue: Vec::new(),
         queue_index: None,
         play_request_id: 0,
+        retry_req_id: 0,
+        retry_count: 0,
         now_playing: None,
         audio_label: String::new(),
         status: "Loading your playlists…".to_string(),
@@ -2038,9 +2043,26 @@ impl App {
                 self.publish_media();
                 if let Some(err) = self.player.last_error() {
                     log::warn!("playback error: {err}");
-                    self.status = format!("playback error: {err}");
-                    self.status_error = true;
-                    self.now_playing = None;
+                    if self.retry_req_id != self.play_request_id {
+                        self.retry_req_id = self.play_request_id;
+                        self.retry_count = 0;
+                    }
+                    // A stalled/expired proxy URL or truncated response is often
+                    // transient: re-resolve the current track with a fresh URL
+                    // (starting instantly from its cached prefix) before giving up.
+                    if self.retry_count < 2 && self.queue_index.is_some() {
+                        self.retry_count += 1;
+                        log::warn!(
+                            "auto re-resolving track (attempt {}/2) after: {err}",
+                            self.retry_count
+                        );
+                        self.status = format!("Reconnecting to audio source ({}/2)…", self.retry_count);
+                        self.play_current(tx.clone());
+                    } else {
+                        self.status = format!("playback error: {err}");
+                        self.status_error = true;
+                        self.now_playing = None;
+                    }
                 } else if !self.resolving && self.now_playing.is_some() && self.player.is_done() {
                     // End of track: advance only when auto-advance is on,
                     // otherwise just stop playback.
@@ -2212,6 +2234,7 @@ impl App {
                     return;
                 }
                 self.resolving = false;
+                self.retry_count = 0;
                 if let Some(track) = &self.now_playing {
                     log::info!("audio PLAYING req={} '{}' label='{}'", req_id, track.name, self.audio_label);
                     self.status = format!(

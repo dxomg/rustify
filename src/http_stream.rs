@@ -51,7 +51,8 @@ fn http_client() -> &'static reqwest::blocking::Client {
     static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::blocking::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(8)) // fail fast on stalled proxy streams
             .build()
             .expect("failed to build HTTP client")
     })
@@ -255,7 +256,7 @@ impl Net {
     /// Range. Appends decrypted-ready bytes into `b.buf`.
     fn read_chunk(&mut self, b: &mut Buf) -> io::Result<bool> {
         let mut chunk = [0u8; READ_CHUNK];
-        for attempt in 0..5 {
+        for attempt in 0..2 {
             let Some(res) = self.response.as_mut() else {
                 self.connect(b.base + b.buf.len() as u64 + self.skip, b)
                     .map_err(|e| io::Error::other(e.to_string()))?;
@@ -264,7 +265,7 @@ impl Net {
             match res.read(&mut chunk) {
                 Ok(0) => {
                     let downloaded = b.base + b.buf.len() as u64 + self.skip;
-                    if b.total.is_some_and(|t| downloaded < t) && attempt < 4 {
+                    if b.total.is_some_and(|t| downloaded < t) && attempt < 1 {
                         log::debug!("audio stream ended early at {downloaded}; resuming via Range");
                         std::thread::sleep(Duration::from_millis(100 * (attempt + 1) as u64));
                         if let Err(e) = self.connect(downloaded, b) {
