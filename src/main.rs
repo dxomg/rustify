@@ -17,6 +17,8 @@ mod spotify;
 mod theme;
 mod tui;
 mod visualizer;
+#[cfg(target_os = "windows")]
+mod windows_media;
 mod yt_proxy;
 
 use clap::{Parser, Subcommand};

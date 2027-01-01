@@ -45,7 +45,9 @@ impl MediaControl {
         };
         #[cfg(target_os = "linux")]
         linux::start(tx, control.state.clone()).await;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "windows")]
+        crate::windows_media::start(tx);
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let _ = tx;
         control
     }

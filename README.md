@@ -147,7 +147,7 @@ or artist. Hide the entire view and its nav/chip entries with
 | `I` / `X` | Add selected track to a playlist / remove track from current playlist or Liked Songs |
 | `m` | Context menu for the selected track or playlist |
 | `F` | Invalidate metadata cache and refresh the current view |
-| Media keys | Play/Pause, Next, Previous, Stop, Volume Up/Down (crossterm media keys; MPRIS2 on Linux) |
+| Media keys | Play/Pause, Next, Previous, Stop, Volume Up/Down (global hotkeys on Windows; MPRIS2 on Linux) |
 | `S` | Open the settings menu |
 | `?` | Toggle help overlay |
 | `q` | Quit |
@@ -336,6 +336,12 @@ defaults. Example:
 
 - **Media keys**: Play/Pause, Next, Previous (restarts if >3s in), Stop, and
   volume keys are handled directly via crossterm's `MediaKeyCode`.
+- **Windows media keys**: rustify sets the process AppUserModelID
+  (`dxomg.rustify`) so its WASAPI audio session is identified in Windows'
+  volume mixer, and registers **global hotkeys** for Play/Pause, Next, Previous,
+  Stop, Volume Up/Down — so physical media keys work even when Windows Terminal
+  holds focus. (Windows' SMTC "Now Playing" metadata UI is not published; that
+  requires a WinRT media-session publisher.)
 - **Linux MPRIS2**: rustify registers as `org.mpris.MediaPlayer2.rustify`, so
   GNOME/KDE/system media controls and global media keys see it as a music app
   and control playback (pure-Rust `zbus`, no libdbus required). If no D-Bus
