@@ -108,9 +108,15 @@ impl RichPresence {
                         ipc = None;
                         connected_id = None;
                         if let Ok(mut c) = DiscordIpc::connect(&cid) {
-                            let _ = c.send(1, &payload);
-                            ipc = Some(c);
-                            connected_id = Some(cid);
+                            match c.send(1, &payload) {
+                                Ok(()) => {
+                                    ipc = Some(c);
+                                    connected_id = Some(cid);
+                                }
+                                Err(e) => {
+                                    log::warn!("Discord presence update failed after reconnect: {e}");
+                                }
+                            }
                         }
                     } else {
                         log::debug!("Discord presence published seq={seq}");
@@ -354,6 +360,25 @@ impl DiscordIpc {
                         ));
                         continue;
                     }
+                    // Discord's named pipes are message-mode: a single WriteFile
+                    // must contain the whole frame, and PIPE_NOWAIT prevents a
+                    // stalled Discord client from blocking the presence worker
+                    // forever (which would freeze all future updates).
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::io::AsRawHandle;
+                        use windows::Win32::Foundation::HANDLE;
+                        use windows::Win32::System::Pipes::{SetNamedPipeHandleState, PIPE_NOWAIT};
+                        let mut mode = PIPE_NOWAIT;
+                        unsafe {
+                            let _ = SetNamedPipeHandleState(
+                                HANDLE(ipc.stream.as_raw_handle()),
+                                Some(&mut mode),
+                                None,
+                                None,
+                            );
+                        }
+                    }
                     return Ok(ipc);
                 }
                 Err(e) => last_err = Some(e),
@@ -397,11 +422,25 @@ impl DiscordIpc {
     fn send(&mut self, op: u32, payload: &serde_json::Value) -> std::io::Result<()> {
         let body = serde_json::to_vec(payload)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let mut frame = [0u8; 8];
-        frame[0..4].copy_from_slice(&op.to_le_bytes());
-        frame[4..8].copy_from_slice(&(body.len() as u32).to_le_bytes());
-        self.stream.write_all(&frame)?;
-        self.stream.write_all(&body)?;
-        self.stream.flush()
+        // One contiguous write: message-mode named pipes treat each WriteFile as
+        // one message, so splitting header and body breaks Discord's framing.
+        let mut frame = Vec::with_capacity(8 + body.len());
+        frame.extend_from_slice(&op.to_le_bytes());
+        frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&body);
+        let mut stream = self.stream.try_clone()?;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = stream.write_all(&frame).and_then(|_| stream.flush());
+            let _ = done_tx.send(res);
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap_or_else(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Discord IPC write timed out",
+                ))
+            })
     }
 }
