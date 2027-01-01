@@ -365,7 +365,7 @@ impl HttpStream {
             Some(std::thread::spawn(move || loop {
                 let headroom = HEADROOM_BYTES.load(Ordering::Relaxed);
                 {
-                    let mut b = buf.lock().unwrap();
+                    let b = buf.lock().unwrap();
                     if b.stopped {
                         break;
                     }

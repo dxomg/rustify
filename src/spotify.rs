@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     path::PathBuf,
     sync::Arc,
@@ -15,6 +16,19 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 use crate::{cache, config::{Config, ConfigError}};
+
+const WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const WEB_APP_VERSION: &str = "1.2.88.248.g539a4816";
+const LIBRARY_HASH: &str = "a3c1ff58e6a36fec5fe1e3a193dc95d9071d96b9ba53c5ba9c1494fb1ee73915";
+const PLAYLIST_EDIT_HASH: &str = "47c69e71df79e3c80e4af7e7a9a727d82565bb20ae20dc820d6bc6f94def482d";
+
+fn cfg_client_id() -> String {
+    Config::load().map(|c| c.client_id().to_string()).unwrap_or_else(|_| crate::config::DEFAULT_CLIENT_ID.to_string())
+}
+
+fn cfg_redirect_uri() -> String {
+    Config::load().map(|c| c.redirect_uri()).unwrap_or_else(|_| format!("http://127.0.0.1:{}/login", crate::config::DEFAULT_OAUTH_PORT))
+}
 
 const OAUTH_SCOPES: &[&str] = &[
     "streaming",
@@ -662,6 +676,101 @@ impl Spotify {
         })
     }
 
+    /// Call Spotify's pathfinder GraphQL mutation endpoint (used by the web
+    /// player) with the session's client-token; avoids `api.spotify.com` 429s.
+    async fn graph_call(
+        &self,
+        operation: &str,
+        hash: &str,
+        variables: serde_json::Value,
+    ) -> Result<serde_json::Value, SpotifyError> {
+        let session = self.session().await?;
+        let client_token = session
+            .spclient()
+            .client_token()
+            .await
+            .map_err(|e| SpotifyError::Api(0, format!("client-token: {e}")))?;
+        let mut auth = load_auth()?.ok_or(SpotifyError::NotLoggedIn)?;
+        if auth.needs_refresh() && !auth.refresh_token.is_empty() {
+            auth = Auth::from_oauth(
+                &refresh_token(&cfg_client_id(), &cfg_redirect_uri(), &auth.refresh_token).await?,
+            );
+            save_auth(&auth)?;
+        }
+        let body = serde_json::json!({
+            "operationName": operation,
+            "variables": variables,
+            "extensions": { "persistedQuery": { "version": 1, "sha256Hash": hash } }
+        });
+        let res = self
+            .api_client
+            .post("https://api-partner.spotify.com/pathfinder/v2/query")
+            .bearer_auth(&auth.access_token)
+            .header("client-token", client_token)
+            .header("Content-Type", "application/json")
+            .header("Origin", "https://open.spotify.com")
+            .header("Referer", "https://open.spotify.com/")
+            .header("User-Agent", WEB_USER_AGENT)
+            .header("App-Platform", "WebPlayer")
+            .header("spotify-app-version", WEB_APP_VERSION)
+            .json(&body)
+            .send()
+            .await?;
+        let status = res.status();
+        let text = res.text().await?;
+        if !status.is_success() {
+            return Err(SpotifyError::Api(status.as_u16(), text));
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(errors) = v.get("errors").and_then(|e| e.as_array()) {
+                if !errors.is_empty() {
+                    return Err(SpotifyError::Api(
+                        400,
+                        serde_json::to_string(errors).unwrap_or_else(|_| "graph errors".into()),
+                    ));
+                }
+            }
+            return Ok(v);
+        }
+        Ok(serde_json::json!({}))
+    }
+
+    /// POST JSON to librespot's spclient (automatically attaches login5 Bearer
+    /// token and client-token).
+    async fn spclient_mutate(
+        &self,
+        endpoint: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, SpotifyError> {
+        let session = self.session().await?;
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+        headers.insert(
+            http::header::ORIGIN,
+            http::HeaderValue::from_static("https://open.spotify.com"),
+        );
+        headers.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_static(WEB_USER_AGENT),
+        );
+        let res = session
+            .spclient()
+            .request_as_json(
+                &http::Method::POST,
+                endpoint,
+                Some(headers),
+                Some(&body.to_string()),
+            )
+            .await?;
+        if res.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(serde_json::json!({}));
+        }
+        Ok(serde_json::from_slice(&res)?)
+    }
+
     /// Call the Spotify Web API v1 with the stored OAuth access token.
     async fn api(
         &self,
@@ -759,65 +868,117 @@ impl Spotify {
         Ok((uris, flags))
     }
 
-    /// Like or unlike one or more tracks.
+    /// Like or unlike one or more tracks via Spotify's pathfinder library mutation.
     pub async fn set_liked(&self, track_uris: &[String], liked: bool) -> Result<(), SpotifyError> {
         if track_uris.is_empty() {
             return Ok(());
         }
-        let ids = track_uris
-            .iter()
-            .map(|u| Self::track_id(u))
-            .collect::<Vec<_>>()
-            .join(",");
-        let method = if liked {
-            reqwest::Method::PUT
-        } else {
-            reqwest::Method::DELETE
-        };
-        self.api(method, &format!("/me/tracks?ids={ids}"), None).await?;
+        let op = if liked { "addToLibrary" } else { "removeFromLibrary" };
+        self.graph_call(op, LIBRARY_HASH, serde_json::json!({ "uris": track_uris }))
+            .await?;
+        cache::meta().invalidate(Some("playlist_tracks:spotify:user:"));
         Ok(())
     }
 
-    /// Create a new playlist for the current user; returns (name, uri).
+    fn name_desc_op(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "kind": 6,
+            "updateListAttributes": {
+                "newAttributes": {
+                    "values": {
+                        "name": name,
+                        "description": "",
+                        "formatAttributes": [],
+                        "pictureSize": []
+                    },
+                    "noValue": []
+                }
+            }
+        })
+    }
+
+    /// Create a new playlist via spclient `/playlist/v2/playlist`.
     pub async fn create_playlist(
         &self,
         name: &str,
-        public: bool,
+        _public: bool,
     ) -> Result<(String, String), SpotifyError> {
         let v = self
-            .api(
-                reqwest::Method::POST,
-                &format!("/users/{}/playlists", self.username()),
-                Some(serde_json::json!({ "name": name, "public": public })),
+            .spclient_mutate(
+                "/playlist/v2/playlist",
+                serde_json::json!({ "ops": [Self::name_desc_op(name)] }),
             )
             .await?;
-        let id = v
-            .get("id")
+        let uri = v
+            .get("uri")
             .and_then(|s| s.as_str())
-            .ok_or_else(|| SpotifyError::Api(200, "create playlist returned no id".into()))?;
-        Ok((name.to_string(), format!("spotify:playlist:{id}")))
+            .ok_or_else(|| SpotifyError::Api(200, format!("create playlist returned no uri: {v}")))?;
+        let user = self.username();
+        self.spclient_mutate(
+            &format!("/playlist/v2/user/{user}/rootlist/changes"),
+            serde_json::json!({
+                "deltas": [{
+                    "ops": [{
+                        "kind": 2,
+                        "add": {
+                            "items": [{
+                                "uri": uri,
+                                "attributes": {
+                                    "timestamp": crate::cache::now_secs() * 1000,
+                                    "formatAttributes": [],
+                                    "availableSignals": []
+                                }
+                            }],
+                            "addFirst": true
+                        }
+                    }],
+                    "info": { "source": { "client": 5 } }
+                }]
+            }),
+        )
+        .await?;
+        cache::meta().invalidate(Some("playlists:"));
+        Ok((name.to_string(), uri.to_string()))
     }
 
     pub async fn rename_playlist(&self, playlist_uri: &str, name: &str) -> Result<(), SpotifyError> {
-        let id = Self::playlist_id(playlist_uri)?;
-        self.api(
-            reqwest::Method::PUT,
-            &format!("/playlists/{id}"),
-            Some(serde_json::json!({ "name": name })),
+        Self::playlist_id(playlist_uri)?;
+        let bare = Self::playlist_id(playlist_uri)?;
+        self.spclient_mutate(
+            &format!("/playlist/v2/playlist/{bare}/changes"),
+            serde_json::json!({
+                "deltas": [{
+                    "ops": [Self::name_desc_op(name)],
+                    "info": { "source": { "client": 5 } }
+                }]
+            }),
         )
         .await?;
+        cache::meta().invalidate(Some("playlists:"));
         Ok(())
     }
 
-    /// Unfollow/delete a user-owned playlist.
+    /// Unfollow/delete a user-owned playlist via spclient rootlist changes.
     pub async fn delete_playlist(&self, playlist_uri: &str) -> Result<(), SpotifyError> {
-        let id = Self::playlist_id(playlist_uri)?;
-        self.api(
-            reqwest::Method::DELETE,
-            &format!("/playlists/{id}/followers"),
-            None,
+        Self::playlist_id(playlist_uri)?;
+        let user = self.username();
+        self.spclient_mutate(
+            &format!("/playlist/v2/user/{user}/rootlist/changes"),
+            serde_json::json!({
+                "deltas": [{
+                    "ops": [{
+                        "kind": 3,
+                        "rem": {
+                            "items": [{ "uri": playlist_uri }],
+                            "itemsAsKey": true
+                        }
+                    }],
+                    "info": { "source": { "client": 5 } }
+                }]
+            }),
         )
         .await?;
+        cache::meta().invalidate(Some("playlists:"));
         Ok(())
     }
 
@@ -826,14 +987,68 @@ impl Spotify {
         playlist_uri: &str,
         track_uris: &[String],
     ) -> Result<(), SpotifyError> {
-        let id = Self::playlist_id(playlist_uri)?;
-        self.api(
-            reqwest::Method::POST,
-            &format!("/playlists/{id}/tracks"),
-            Some(serde_json::json!({ "uris": track_uris })),
+        Self::playlist_id(playlist_uri)?;
+        self.graph_call(
+            "addToPlaylist",
+            PLAYLIST_EDIT_HASH,
+            serde_json::json!({
+                "playlistUri": playlist_uri,
+                "uris": track_uris,
+                "newPosition": { "moveType": "BOTTOM_OF_PLAYLIST" }
+            }),
         )
         .await?;
+        cache::meta().invalidate(Some(&format!("playlist_tracks:{playlist_uri}")));
         Ok(())
+    }
+
+    /// Fetch track URI -> playlist item UID using spclient playlist v2 protobuf.
+    async fn playlist_item_uids(&self, playlist_uri: &str) -> Result<HashMap<String, String>, SpotifyError> {
+        let bare = Self::playlist_id(playlist_uri)?;
+        let session = self.session().await?;
+        let client_token = session
+            .spclient()
+            .client_token()
+            .await
+            .map_err(|e| SpotifyError::Api(0, format!("client-token: {e}")))?;
+        let mut auth = load_auth()?.ok_or(SpotifyError::NotLoggedIn)?;
+        if auth.needs_refresh() && !auth.refresh_token.is_empty() {
+            auth = Auth::from_oauth(
+                &refresh_token(&cfg_client_id(), &cfg_redirect_uri(), &auth.refresh_token).await?,
+            );
+            save_auth(&auth)?;
+        }
+        let res = self
+            .api_client
+            .get(format!("https://spclient.wg.spotify.com/playlist/v2/playlist/{bare}"))
+            .bearer_auth(&auth.access_token)
+            .header("client-token", client_token)
+            .header("Origin", "https://open.spotify.com")
+            .header("User-Agent", WEB_USER_AGENT)
+            .send()
+            .await?;
+        if !res.status().is_success() {
+            return Err(SpotifyError::Api(res.status().as_u16(), "playlist get".into()));
+        }
+        use protobuf::Message;
+        let content = librespot_protocol::playlist4_external::SelectedListContent::parse_from_bytes(
+            &res.bytes().await?,
+        )
+        .map_err(|e| SpotifyError::Api(0, format!("playlist protobuf: {e}")))?;
+        let map = content
+            .contents
+            .into_option()
+            .map(|c| {
+                c.items
+                    .into_iter()
+                    .filter_map(|item| {
+                        let attrs = item.attributes.into_option()?;
+                        Some((item.uri?, bytes_to_base62(attrs.item_id?)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(map)
     }
 
     pub async fn remove_from_playlist(
@@ -841,17 +1056,23 @@ impl Spotify {
         playlist_uri: &str,
         track_uris: &[String],
     ) -> Result<(), SpotifyError> {
-        let id = Self::playlist_id(playlist_uri)?;
-        let tracks: Vec<_> = track_uris
+        let uid_for = self.playlist_item_uids(playlist_uri).await?;
+        let uids: Vec<String> = track_uris
             .iter()
-            .map(|uri| serde_json::json!({ "uri": uri }))
+            .filter_map(|u| uid_for.get(u.as_str()).cloned())
             .collect();
-        self.api(
-            reqwest::Method::DELETE,
-            &format!("/playlists/{id}/tracks"),
-            Some(serde_json::json!({ "tracks": tracks })),
+        if uids.is_empty() {
+            return Err(SpotifyError::InvalidUri(
+                "track not found in playlist (cannot remove)".into(),
+            ));
+        }
+        self.graph_call(
+            "removeFromPlaylist",
+            PLAYLIST_EDIT_HASH,
+            serde_json::json!({ "playlistUri": playlist_uri, "uids": uids }),
         )
         .await?;
+        cache::meta().invalidate(Some(&format!("playlist_tracks:{playlist_uri}")));
         Ok(())
     }
 
@@ -941,6 +1162,35 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Spotify login; performs and reverts a small library mutation"]
+    fn spclient_mutations_work() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let sp = Spotify::connect(&Config::default()).await.unwrap();
+            let tracks = sp.search("Daft Punk Around the World").await.unwrap();
+            let uri = tracks[0].uri.clone();
+
+            sp.set_liked(&[uri.clone()], true).await.expect("like via pathfinder");
+            sp.set_liked(&[uri.clone()], false).await.expect("unlike via pathfinder");
+
+            let (name, pl) = sp
+                .create_playlist("rustify-tmp-test", false)
+                .await
+                .expect("create playlist via spclient");
+            let result = async {
+                sp.add_to_playlist(&pl, &[uri.clone()]).await?;
+                sp.remove_from_playlist(&pl, &[uri.clone()]).await?;
+                sp.rename_playlist(&pl, "rustify-tmp-test-2").await?;
+                Ok::<_, SpotifyError>(())
+            }
+            .await;
+            let _ = sp.delete_playlist(&pl).await;
+            result.expect("playlist edit mutations");
+            eprintln!("spclient mutations ok: {name} {pl}");
+        });
+    }
+
+    #[test]
     #[ignore = "requires Spotify login"]
     fn probe_radio_artist_album() {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -969,6 +1219,34 @@ mod tests {
             eprintln!("liked status: {:?}", sp.liked_status(&[t.uri.clone()]).await);
         });
     }
+}
+
+/// Convert a playlist item's raw `item_id` bytes to Spotify's base62 UID.
+fn bytes_to_base62(mut bytes: Vec<u8>) -> String {
+    while bytes.first() == Some(&0) {
+        bytes.remove(0);
+    }
+    if bytes.is_empty() {
+        return "0".into();
+    }
+    const ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut out = Vec::new();
+    while !bytes.is_empty() {
+        let mut rem = 0u32;
+        let mut next = Vec::new();
+        for &b in &bytes {
+            let cur = (rem << 8) | b as u32;
+            let q = cur / 62;
+            rem = cur % 62;
+            if !next.is_empty() || q != 0 {
+                next.push(q as u8);
+            }
+        }
+        out.push(ALPHABET[rem as usize]);
+        bytes = next;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
 }
 
 async fn spawn_oauth(client_id: String, redirect_uri: String) -> Result<OAuthToken, SpotifyError> {

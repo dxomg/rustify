@@ -104,12 +104,10 @@ preview (click it or press `l` to expand to full-screen lyrics).
 - **Artists & albums** (`A` / `E` on a track, `4` / `5` for followed artists and saved albums): `Artist::get` shows top tracks + album/single releases (`Tab` switches between them); `Album::get` shows full album tracklists.
 - **Liked Songs & playlists** (`L`, `C`, `M`, `D`, `I`, `X`, or `m` for the context menu): like/unlike tracks, create/rename/delete playlists, add tracks to a playlist, remove tracks from a playlist or Liked Songs.
 
-> Playlist and library **write** operations use Spotify's Web API v1 with your
-> OAuth token. Run `rustify login` once after upgrading so the new
-> `playlist-modify-private`, `playlist-modify-public`, and `user-library-modify`
-> scopes are granted (the app shows a clear message if permissions are missing).
-> If the shared default client ID hits Web API 429 rate limits, set your own
-> `spotify_client_id` in `config.json`.
+> Playlist and library **write** operations (like/unlike, create/rename/delete
+> playlists, add/remove tracks) go through librespot's `spclient` and Spotify's
+> pathfinder GraphQL mutations using your existing session's client-token — no
+> extra OAuth scopes, no re-login, and no Web API 429 limits.
 
 ## Keybindings
 
