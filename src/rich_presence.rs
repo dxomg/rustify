@@ -331,7 +331,10 @@ impl DiscordIpc {
         let mut last = None;
         for path in candidates {
             match std::os::unix::net::UnixStream::connect(&path) {
-                Ok(stream) => return Ok(stream.into()),
+                Ok(stream) => {
+                    let fd: std::os::fd::OwnedFd = stream.into();
+                    return Ok(std::fs::File::from(fd));
+                }
                 Err(e) => last = Some(e),
             }
         }
