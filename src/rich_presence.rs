@@ -13,7 +13,10 @@ use crate::config::Config;
 
 /// Public Discord RPC application named "spotify" used by open-source Spotify
 /// presence bridges. Using this ID with a `Listening` activity gives Discord's
-/// familiar "Listening to Spotify" card with zero app setup. Set
+/// familiar "Listening to Spotify" card with zero app setup, and `build_activity`
+/// matches the first-party Spotify layout (title / artist / album art / progress
+/// / track link). Discord reserves first-party flags and the `Spotify` app name
+/// from its own integration, so an IPC client cannot set those directly; set
 /// `rich_presence.discord_client_id` to use your own Discord application instead.
 pub const DEFAULT_DISCORD_CLIENT_ID: &str = "1522058393898975252";
 
@@ -41,6 +44,8 @@ pub struct PresenceState {
     pub artist: String,
     pub album: String,
     pub cover_url: Option<String>,
+    /// Spotify track URI (`spotify:track:<id>`) for `sync_id` and track links.
+    pub track_uri: Option<String>,
     pub playing: bool,
     /// Unix timestamp (seconds) when the current track started at its current position.
     pub started_at: i64,
@@ -210,6 +215,9 @@ fn send_clear(ipc: &mut DiscordIpc) -> std::io::Result<()> {
     ipc.send(1, &activity_payload(None))
 }
 
+/// Build a Listening activity matching Discord's first-party Spotify card:
+/// title on line 1, artist on line 2, album art + album hover text, start/end
+/// timestamps, Spotify track `sync_id`, and clickable track/artist links.
 fn build_activity(state: &PresenceState) -> serde_json::Value {
     if state.title.is_empty() {
         return serde_json::json!({
@@ -219,16 +227,27 @@ fn build_activity(state: &PresenceState) -> serde_json::Value {
             "instance": false
         });
     }
+    let track_id = state
+        .track_uri
+        .as_deref()
+        .and_then(|uri| uri.strip_prefix("spotify:track:"))
+        .filter(|id| !id.is_empty());
     let mut activity = serde_json::json!({
         "type": 2, // Listening
         "details": state.title,
         "state": if state.playing {
-            format!("{} — {}", state.artist, state.album)
+            state.artist.clone()
         } else {
             format!("Paused · {}", state.artist)
         },
         "instance": false
     });
+    if let Some(id) = track_id {
+        activity["sync_id"] = serde_json::json!(id);
+        let url = format!("https://open.spotify.com/track/{id}");
+        activity["details_url"] = serde_json::json!(url);
+        activity["state_url"] = serde_json::json!(url);
+    }
     if let Some(url) = &state.cover_url {
         activity["assets"] = serde_json::json!({
             "large_image": url,
@@ -255,15 +274,28 @@ mod tests {
             artist: "Daft Punk".into(),
             album: "Homework".into(),
             cover_url: Some("https://i.scdn.co/image/abc".into()),
+            track_uri: Some("spotify:track:0ct6r3EGTcMLPtrXHDvVjc".into()),
             playing: true,
             started_at: 1000,
             ends_at: 1429,
         };
         let a = build_activity(&state);
         assert_eq!(a["type"], 2);
+        assert_eq!(a["details"], "Around the World");
+        assert_eq!(a["state"], "Daft Punk"); // Spotify: artist only
         assert_eq!(a["assets"]["large_image"], "https://i.scdn.co/image/abc");
         assert_eq!(a["assets"]["large_text"], "Homework");
         assert_eq!(a["timestamps"]["start"], 1000);
+        assert_eq!(a["timestamps"]["end"], 1429);
+        assert_eq!(a["sync_id"], "0ct6r3EGTcMLPtrXHDvVjc");
+        assert_eq!(
+            a["details_url"],
+            "https://open.spotify.com/track/0ct6r3EGTcMLPtrXHDvVjc"
+        );
+        assert_eq!(
+            a["state_url"],
+            "https://open.spotify.com/track/0ct6r3EGTcMLPtrXHDvVjc"
+        );
     }
 
     #[test]
@@ -300,6 +332,7 @@ mod tests {
             artist: "Daft Punk".into(),
             album: "Homework".into(),
             cover_url: None,
+            track_uri: None,
             playing: true,
             started_at: 1000,
             ends_at: 1429,
