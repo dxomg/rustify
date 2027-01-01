@@ -87,6 +87,11 @@ impl MetaCache {
     }
 }
 
+/// Minimum downloaded bytes before a partial cache file is worth resuming.
+/// Anything smaller holds < ~1s of audio and would just block on the network
+/// before producing sound, defeating instant start.
+const MIN_PARTIAL_BYTES: u64 = 128 * 1024;
+
 /// Bounded on-disk cache of downloaded songs with LRU eviction.
 pub struct AudioCache {
     dir: PathBuf,
@@ -158,7 +163,11 @@ impl AudioCache {
         .ok()?;
         let path = self.temp_path(key);
         let len = fs::metadata(&path).ok()?.len();
-        if len == 0 || len != meta.len {
+        if len < MIN_PARTIAL_BYTES || len != meta.len {
+            // Tiny stubs hold no meaningful audio; discard them.
+            if len < MIN_PARTIAL_BYTES {
+                self.remove_partial(key);
+            }
             return None;
         }
         Some((path, len, meta.fingerprint))
@@ -201,17 +210,18 @@ impl AudioCache {
 
     #[cfg(test)]
     pub fn begin_write(&self, key: &str) -> io::Result<(PathBuf, fs::File)> {
-        self.begin_write_tagged(key, "")
+        self.begin_write_tagged(key)
     }
 
     /// Start a fresh partial cache file tagged with the resolved format fingerprint.
-    pub fn begin_write_tagged(&self, key: &str, fingerprint: &str) -> io::Result<(PathBuf, fs::File)> {
+    pub fn begin_write_tagged(&self, key: &str) -> io::Result<(PathBuf, fs::File)> {
         if self.max_bytes() == 0 {
             return Err(io::Error::other("song cache disabled"));
         }
         let tmp = self.temp_path(key);
         let file = fs::File::create(&tmp)?;
-        self.write_partial_meta(key, fingerprint, 0);
+        // Clear any old sidecar until a meaningful prefix is actually kept.
+        let _ = fs::remove_file(self.partial_meta_path(key));
         Ok((tmp, file))
     }
 
@@ -376,7 +386,11 @@ impl CacheTicket {
         if let Some(mut w) = st.writer.take() {
             let _ = w.flush();
         }
-        cache.write_partial_meta(&st.key, &st.fingerprint, st.written);
+        if st.written >= MIN_PARTIAL_BYTES {
+            cache.write_partial_meta(&st.key, &st.fingerprint, st.written);
+        } else {
+            cache.abort(&st.tmp);
+        }
     }
 }
 
@@ -410,7 +424,7 @@ impl<R: Read + Seek> CachedReader<R> {
         let (tmp, file) = if offset > 0 {
             cache.begin_append(&key, offset)?
         } else {
-            cache.begin_write_tagged(&key, fingerprint)?
+            cache.begin_write_tagged(&key)?
         };
         let ok = Arc::new(AtomicBool::new(true));
         let complete = Arc::new(AtomicBool::new(false));
@@ -615,7 +629,9 @@ mod tests {
     fn partial_cache_can_keep_and_append_then_commit() {
         let dir = std::env::temp_dir().join(format!("rustify-cache-splice-{}", now_secs()));
         let cache = AudioCache::new(dir.clone(), 10);
-        let data = b"full song bytes streamed in two parts".to_vec();
+        let data: Vec<u8> = (0..(MIN_PARTIAL_BYTES as usize * 2))
+            .map(|i| (i % 251) as u8)
+            .collect();
         let (mut reader, ticket) = CachedReader::new_tagged(
             std::io::Cursor::new(data.clone()),
             &cache,
@@ -624,20 +640,20 @@ mod tests {
             0,
         )
         .unwrap();
-        let mut prefix = [0u8; 10];
+        let mut prefix = vec![0u8; MIN_PARTIAL_BYTES as usize];
         reader.read_exact(&mut prefix).unwrap();
         drop(reader);
         ticket.keep_partial(&cache);
 
         let (path, len, fp) = cache.partial("k").expect("reusable cached prefix");
-        assert_eq!(&prefix[..], &data[..10]);
-        assert_eq!(len, 10);
+        assert_eq!(&prefix[..], &data[..prefix.len()]);
+        assert_eq!(len, MIN_PARTIAL_BYTES);
         assert_eq!(fp, "mp3:128");
         assert_eq!(fs::read(&path).unwrap(), prefix);
 
         // Resume from offset 10 and finish the song.
         let (mut tail_reader, tail_ticket) = CachedReader::new_tagged(
-            std::io::Cursor::new(data[10..].to_vec()),
+            std::io::Cursor::new(data[MIN_PARTIAL_BYTES as usize..].to_vec()),
             &cache,
             "k".into(),
             "mp3:128",
@@ -652,6 +668,28 @@ mod tests {
         assert_eq!(cache.get("k"), Some(dir.join("k.audio")));
         assert_eq!(fs::read(dir.join("k.audio")).unwrap(), data);
         assert!(cache.partial("k").is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tiny_partial_prefixes_are_discarded() {
+        let dir = std::env::temp_dir().join(format!("rustify-cache-tiny-{}", now_secs()));
+        let cache = AudioCache::new(dir.clone(), 10);
+        let (mut reader, ticket) = CachedReader::new_tagged(
+            std::io::Cursor::new(b"tiny stub".to_vec()),
+            &cache,
+            "tiny".into(),
+            "mp3:128",
+            0,
+        )
+        .unwrap();
+        let mut buf = [0u8; 4];
+        reader.read_exact(&mut buf).unwrap();
+        drop(reader);
+        ticket.keep_partial(&cache);
+        assert!(cache.partial("tiny").is_none());
+        assert!(!dir.join("tiny.part").exists());
+        assert!(!dir.join("tiny.part.json").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

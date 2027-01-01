@@ -630,8 +630,8 @@ mod tests {
         let fp = src.fingerprint.clone().expect("fingerprint");
         let key = cache::audio().key(&track.uri, "best", "ytm");
 
-        // Simulate stopping after ~96 KB of cached audio.
-        let prefix_len = 96 * 1024u64;
+        // Simulate stopping after ~160 KB of cached audio.
+        let prefix_len = 160 * 1024u64;
         let (part_path, cached_len) = rt.block_on(async {
             tokio::task::spawn_blocking({
                 let src = src.clone();
@@ -680,11 +680,24 @@ mod tests {
             expected_fingerprint: fp,
         };
         let (mut base, _) = open_decoder(&partial, Some(key.clone()), 0).expect("prefix decoder");
-        let mut splice = SpliceSource::new(base, pending, Some(key), ticket_slot.clone());
         use rodio::Source as _;
+        // The cached prefix alone must yield over a second of PCM so playback
+        // starts instantly, before the live stream resolves.
+        let mut prefix_samples = 0;
+        for _ in 0..100_000 {
+            if base.next().is_some() {
+                prefix_samples += 1;
+            } else {
+                break;
+            }
+        }
+        eprintln!("cached prefix decoded {prefix_samples} samples");
+        assert!(prefix_samples > 44_100, "prefix must produce >1s of audio");
+        let (mut base, _) = open_decoder(&partial, Some(key.clone()), 0).expect("prefix decoder");
+        let mut splice = SpliceSource::new(base, pending, Some(key), ticket_slot.clone());
         let mut total = 0;
         let mut peak = 0.0f32;
-        for _ in 0..600_000 {
+        for _ in 0..2_000_000 {
             if let Some(s) = splice.next() {
                 total += 1;
                 peak = peak.max(s.abs());
@@ -693,7 +706,7 @@ mod tests {
             }
         }
         eprintln!("spliced {total} samples, peak={peak}");
-        assert!(total > 400_000, "should continue past cached prefix");
+        assert!(total > 1_000_000, "should continue past cached prefix");
         assert!(peak > 0.001, "spliced audio should be non-silent");
         assert!(ticket_slot.lock().unwrap().is_some(), "live half cache ticket should be active");
     }
