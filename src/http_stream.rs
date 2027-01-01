@@ -52,7 +52,7 @@ fn http_client() -> &'static reqwest::blocking::Client {
     CLIENT.get_or_init(|| {
         reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(8)) // fail fast on stalled proxy streams
+            .timeout(Duration::from_secs(6)) // fail fast on stalled proxy streams
             .build()
             .expect("failed to build HTTP client")
     })
@@ -366,9 +366,9 @@ impl HttpStream {
             let mut b = buf.lock().unwrap();
             let mut n = net.lock().unwrap();
             let mut head = [0u8; 12];
-            for attempt in 0..3 {
+            for attempt in 0..2 {
                 if attempt > 0 {
-                    std::thread::sleep(Duration::from_millis(150 * attempt as u64));
+                    std::thread::sleep(Duration::from_millis(150));
                     n.connect(0, &mut b)?;
                 }
                 while b.readable_end().saturating_sub(b.pos.saturating_sub(b.base)) < 12 {
@@ -387,7 +387,7 @@ impl HttpStream {
                 if deezer_track_id.is_some() || looks_like_audio(&head[..count]) {
                     break;
                 }
-                if attempt == 2 {
+                if attempt == 1 {
                     let snippet = String::from_utf8_lossy(&head[..count]);
                     log::warn!("non-audio stream from {}: {:?}", source.label, snippet);
                     return Err(PlayerError::NotAudio(source.label.clone()));

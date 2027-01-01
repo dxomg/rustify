@@ -330,6 +330,7 @@ struct App {
     /// Auto-re-resolve a failed playback with a fresh proxy URL.
     retry_req_id: u64,
     retry_count: u8,
+    last_fingerprint: Option<String>,
     now_playing: Option<TrackInfo>,
     audio_label: String,
     status: String,
@@ -437,6 +438,7 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         play_request_id: 0,
         retry_req_id: 0,
         retry_count: 0,
+        last_fingerprint: None,
         now_playing: None,
         audio_label: String::new(),
         status: "Loading your playlists…".to_string(),
@@ -2051,6 +2053,11 @@ impl App {
                     // transient: re-resolve the current track with a fresh URL
                     // (starting instantly from its cached prefix) before giving up.
                     if self.retry_count < 2 && self.queue_index.is_some() {
+                        if let Some(fp) = self.last_fingerprint.clone() {
+                            if fp.starts_with("ytm:") {
+                                crate::yt_proxy::mark_bad_fingerprint(&fp);
+                            }
+                        }
                         self.retry_count += 1;
                         log::warn!(
                             "auto re-resolving track (attempt {}/2) after: {err}",
@@ -2216,11 +2223,15 @@ impl App {
                     .unwrap_or_default()
                     .as_secs());
                 log::info!(
-                    "audio handed to player req={} label='{}' pending={}",
+                    "audio handed to player req={} label='{}' pending={} fp={:?}",
                     req_id,
                     audio.label,
-                    pending.is_some()
+                    pending.is_some(),
+                    audio.fingerprint
                 );
+                if let Some(fp) = audio.fingerprint.as_deref() {
+                    self.last_fingerprint = Some(fp.to_string());
+                }
                 self.audio_label = audio.label.clone();
                 self.status = format!("Buffering {}…", track.name);
                 let ready_tx = tx.clone();

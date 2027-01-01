@@ -8,6 +8,7 @@
 //! stream proxied through that instance.
 
 use std::{
+    collections::HashMap,
     sync::{OnceLock, RwLock},
     time::{Duration, Instant},
 };
@@ -423,29 +424,83 @@ fn piped_proxy_url(url: &str, proxy_url: Option<&str>) -> String {
     url.to_string()
 }
 
-fn pick_format(mut formats: Vec<YtFormat>, quality: AudioQuality) -> Option<YtFormat> {
+/// Format fingerprints that failed during playback, cooled down for 10 minutes.
+static BAD_FORMATS: OnceLock<std::sync::Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn bad_formats() -> &'static std::sync::Mutex<HashMap<String, Instant>> {
+    BAD_FORMATS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Temporarily avoid a format/container/bitrate that produced a broken stream.
+pub fn mark_bad_fingerprint(fp: &str) {
+    log::warn!("cooling down failed YouTube format {fp} for 10 minutes");
+    bad_formats().lock().unwrap().insert(fp.to_string(), Instant::now());
+}
+
+fn fp_of(f: &YtFormat) -> String {
+    format!("ytm:{}:{}", f.container, f.bitrate)
+}
+
+/// Rank candidate formats best-first so a broken URL can fall through to the
+/// next format (or container) on the same proxy instead of failing the track.
+fn pick_formats(mut formats: Vec<YtFormat>, quality: AudioQuality) -> Vec<YtFormat> {
     formats.retain(|f| is_proxied(&f.url) && f.bitrate > 0);
     if formats.is_empty() {
-        return None;
+        return Vec::new();
     }
+    let cooled = bad_formats().lock().unwrap();
+    let now = Instant::now();
+    let mut usable: Vec<YtFormat> = formats
+        .iter()
+        .filter(|f| {
+            cooled
+                .get(&fp_of(f))
+                .is_none_or(|t| now.duration_since(*t) > Duration::from_secs(600))
+        })
+        .cloned()
+        .collect();
+    // If every format was cooled down, allow them again rather than failing.
+    if usable.is_empty() {
+        usable = formats;
+    }
+    let mut formats = usable;
     // Prefer Opus/WebM on equal bitrate (our dedicated decoder handles it well).
     let rank = |f: &YtFormat| (f.bitrate, u8::from(f.container == "webm"));
-    match quality {
-        AudioQuality::Low => formats.iter().min_by_key(|f| rank(f)).cloned(),
-        AudioQuality::Medium => formats
-            .iter()
-            .filter(|f| f.bitrate <= 140_000)
-            .max_by_key(|f| rank(f))
-            .or_else(|| formats.iter().min_by_key(|f| rank(f)))
-            .cloned(),
-        AudioQuality::High => formats
-            .iter()
-            .filter(|f| f.bitrate >= 110_000 && f.bitrate <= 190_000)
-            .max_by_key(|f| rank(f))
-            .or_else(|| formats.iter().max_by_key(|f| rank(f)))
-            .cloned(),
-        AudioQuality::Best => formats.iter().max_by_key(|f| rank(f)).cloned(),
-    }
+    formats.sort_by_key(|f| std::cmp::Reverse(rank(f)));
+    let mut ordered = match quality {
+        AudioQuality::Low => {
+            formats.sort_by_key(rank);
+            formats
+        }
+        AudioQuality::Medium => {
+            let mut preferred: Vec<_> = formats
+                .iter()
+                .filter(|f| f.bitrate <= 140_000)
+                .cloned()
+                .collect();
+            preferred.sort_by_key(|f| std::cmp::Reverse(rank(f)));
+            preferred.extend(formats.iter().filter(|f| f.bitrate > 140_000).cloned());
+            preferred
+        }
+        AudioQuality::High => {
+            let mut preferred: Vec<_> = formats
+                .iter()
+                .filter(|f| (110_000..=190_000).contains(&f.bitrate))
+                .cloned()
+                .collect();
+            preferred.sort_by_key(|f| std::cmp::Reverse(rank(f)));
+            preferred.extend(formats.into_iter().filter(|f| !(110_000..=190_000).contains(&f.bitrate)));
+            preferred
+        }
+        AudioQuality::Best => formats,
+    };
+    ordered.truncate(5);
+    ordered
+}
+
+#[cfg(test)]
+fn pick_format(formats: Vec<YtFormat>, quality: AudioQuality) -> Option<YtFormat> {
+    pick_formats(formats, quality).into_iter().next()
 }
 
 /// Score a search result against the Spotify track (duration + title/artist overlap).
@@ -579,14 +634,23 @@ async fn verify(client: &reqwest::Client, url: &str, base: &str) -> bool {
         .header("User-Agent", BROWSER_UA)
         .header("Referer", format!("{base}/"))
         .header("Range", "bytes=0-1023")
-        .timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(3))
         .send()
         .await
     else { return false };
     if !(res.status().is_success() || res.status().as_u16() == 206) {
         return false;
     }
-    res.bytes().await.map(|b| !b.is_empty()).unwrap_or(false)
+    // Reject HTML/JSON error pages and confirm the container matches our decoder.
+    let Ok(bytes) = res.bytes().await else { return false };
+    let head = &bytes[..bytes.len().min(12)];
+    let audio_ok = head.starts_with(b"\x1a\x45\xdf\xa3")
+        || head.starts_with(b"ID3")
+        || head.starts_with(b"fLaC")
+        || head.starts_with(b"OggS")
+        || (head.len() >= 2 && head[0] == 0xff && head[1] & 0xe0 == 0xe0)
+        || (head.len() >= 8 && &head[4..8] == b"ftyp");
+    audio_ok
 }
 
 /// Recently working proxy bases (persisted across restarts).
@@ -681,31 +745,32 @@ async fn try_instances(
             ProxyKind::Invidious => formats_invidious(client, &inst.base, &video_id).await,
             ProxyKind::Piped => formats_piped(client, &inst.base, &video_id).await,
         };
-        let Some(chosen) = pick_format(formats, quality) else {
+        let candidates = pick_formats(formats, quality);
+        if candidates.is_empty() {
             failures.push(format!("{}(formats)", inst.base));
             continue;
-        };
-        // Trust recently working instances (fast path); verify untested ones
-        // with a short range GET to avoid handing a dead URL to the player.
-        let trusted = registry()
-            .read()
-            .unwrap()
-            .good
-            .iter()
-            .any(|g| g == &inst.base);
-        if !trusted && !verify(client, &chosen.url, &inst.base).await {
-            failures.push(format!("{}(stream)", inst.base));
-            continue;
         }
+        // Verify the selected URL serves real audio bytes; if a particular
+        // signed URL is broken, try the next format on this proxy before
+        // moving on to another instance.
+        let mut chosen = None;
+        for cand in candidates {
+            if verify(client, &cand.url, &inst.base).await {
+                chosen = Some(cand);
+                break;
+            }
+            failures.push(format!("{}(stream:{})", inst.base, fp_of(&cand)));
+        }
+        let Some(chosen) = chosen else { continue };
         log::info!(
-            "yt_proxy selected {} video={} {} bitrate={} fp=ytm:{}:{}",
+            "yt_proxy selected {} video={} {} bitrate={} fp={}",
             inst.base,
             video_id,
             chosen.container,
             chosen.bitrate,
-            chosen.container,
-            chosen.bitrate
+            fp_of(&chosen)
         );
+        let chosen_fp = fp_of(&chosen);
         note_good(&inst.base);
         return Some(AudioSource {
             url: chosen.url,
@@ -718,7 +783,7 @@ async fn try_instances(
             label: format!("YouTube Music audio ({})", chosen.container),
             deezer_id: None,
             cached_path: None,
-            fingerprint: Some(format!("ytm:{}:{}", chosen.container, chosen.bitrate)),
+            fingerprint: Some(chosen_fp),
         });
     }
     None
