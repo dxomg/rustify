@@ -13,7 +13,7 @@ use rodio::{Decoder, DeviceSinkBuilder, Player, Source};
 use thiserror::Error;
 
 use crate::{
-    cache::{self, CacheTicket},
+    cache::{self, AudioCache, CacheTicket},
     http_stream::HttpStream,
     opus_webm::WebmOpusSource,
     pcm_prefetch::PcmSource,
@@ -337,6 +337,7 @@ struct HybridInput {
 impl HybridInput {
     fn open(
         source: &AudioSource,
+        cache: &AudioCache,
         cache_key: Option<String>,
         prefix_path: &Path,
         prefix_len: u64,
@@ -351,7 +352,7 @@ impl HybridInput {
             let fingerprint = source.fingerprint.clone().unwrap_or_default();
             let (reader, ticket) = cache::CachedReader::new_tagged(
                 stream,
-                cache::audio(),
+                cache,
                 key,
                 &fingerprint,
                 prefix_len,
@@ -418,10 +419,11 @@ impl Seek for HybridInput {
 /// Decode a cached prefix first, then seamlessly continue with decoded PCM
 /// from the freshly resolved live stream. Both halves are the same container
 /// from byte 0, so sample boundaries line up exactly on the handoff.
-struct SpliceSource {
+struct SpliceSource<'a> {
     first: Option<Box<dyn Source<Item = f32> + Send>>,
     first_samples: u64,
     pending: Option<PendingStream>,
+    cache: &'a AudioCache,
     cache_key: Option<String>,
     ticket_slot: Arc<Mutex<Option<CacheTicket>>>,
     channels: std::num::NonZeroU16,
@@ -429,10 +431,11 @@ struct SpliceSource {
     total_duration: Option<Duration>,
 }
 
-impl SpliceSource {
+impl<'a> SpliceSource<'a> {
     fn new(
         first: Box<dyn Source<Item = f32> + Send>,
         pending: PendingStream,
+        cache: &'a AudioCache,
         cache_key: Option<String>,
         ticket_slot: Arc<Mutex<Option<CacheTicket>>>,
     ) -> Self {
@@ -443,6 +446,7 @@ impl SpliceSource {
             first: Some(first),
             first_samples: 0,
             pending: Some(pending),
+            cache,
             cache_key,
             ticket_slot,
             channels,
@@ -459,13 +463,14 @@ impl SpliceSource {
         if !same_fmt {
             log::info!("resolved audio format changed; restarting cache handoff");
             if let Some(k) = &key {
-                cache::audio().remove_partial(k);
+                self.cache.remove_partial(k);
             }
         }
         let mut spliced = false;
         let opened = if same_fmt {
             match open_spliced_decoder(
                 &resolved,
+                self.cache,
                 key.clone(),
                 &pending.cached_path,
                 pending.cached_len,
@@ -478,12 +483,15 @@ impl SpliceSource {
                 Err(e) => {
                     log::warn!("spliced live handoff failed ({e}); restarting stream from byte 0");
                     if let Some(k) = &key {
-                        cache::audio().remove_partial(k);
+                        self.cache.remove_partial(k);
                     }
                     open_decoder(&resolved, key.clone())
                 }
             }
         } else {
+            if let Some(k) = &key {
+                self.cache.remove_partial(k);
+            }
             open_decoder(&resolved, key.clone())
         };
         match opened {
@@ -509,7 +517,7 @@ impl SpliceSource {
     }
 }
 
-impl Iterator for SpliceSource {
+impl Iterator for SpliceSource<'_> {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -526,7 +534,7 @@ impl Iterator for SpliceSource {
     }
 }
 
-impl Source for SpliceSource {
+impl Source for SpliceSource<'_> {
     fn current_span_len(&self) -> Option<usize> {
         None
     }
@@ -557,7 +565,7 @@ impl Source for SpliceSource {
                 .map_err(|e| SeekError::Other(Arc::new(io::Error::other(e.to_string()))))?;
             decoder.try_seek(pos)?;
             if let Some(t) = self.ticket_slot.lock().unwrap().take() {
-                t.keep_partial(cache::audio());
+                t.keep_partial(self.cache);
             }
             self.first = Some(decoder);
             return Ok(());
@@ -576,16 +584,19 @@ impl Source for SpliceSource {
 /// stream. `skip_samples` is the exact number of decoded samples in the prefix.
 fn open_spliced_decoder(
     source: &AudioSource,
+    cache: &AudioCache,
     cache_key: Option<String>,
     prefix_path: &Path,
     prefix_len: u64,
     skip_samples: u64,
 ) -> Result<(Box<dyn Source<Item = f32> + Send>, Option<CacheTicket>), PlayerError> {
     let (decoder, ticket) = open_decoder_with(|| {
-        HybridInput::open(source, cache_key.clone(), prefix_path, prefix_len).map(|(input, ticket)| {
-            let total = input.total;
-            (AudioInput::Hybrid(input), total, ticket)
-        })
+        HybridInput::open(source, cache, cache_key.clone(), prefix_path, prefix_len).map(
+            |(input, ticket)| {
+                let total = input.total;
+                (AudioInput::Hybrid(input), total, ticket)
+            },
+        )
     })?;
     let decoder: Box<dyn Source<Item = f32> + Send> = if skip_samples > 0 {
         Box::new(SkipSamples::new(decoder, skip_samples))
@@ -626,13 +637,15 @@ where
         }
         drop(ticket);
         let (input, total, ticket) = make_input()?;
-        let mut builder = Decoder::builder().with_data(input);
+        let mut builder = Decoder::builder().with_data(input).with_coarse_seek(true);
         if let Some(len) = total {
             builder = builder.with_byte_len(len);
         }
         return Ok((Box::new(builder.build()?), ticket));
     }
-    let mut builder = Decoder::builder().with_data(input);
+    // Coarse seek avoids `AccurateSeekNotSupported` on streams without a time
+    // base and keeps seeks fast on cached files and HTTP Range streams.
+    let mut builder = Decoder::builder().with_data(input).with_coarse_seek(true);
     if let Some(len) = total {
         builder = builder.with_byte_len(len);
     }
@@ -758,6 +771,7 @@ fn play_inner(
             Some(p) => Box::new(SpliceSource::new(
                 decoder,
                 p,
+                cache::audio(),
                 cache_key.clone(),
                 inner.ticket.clone(),
             )),
@@ -1077,7 +1091,7 @@ mod tests {
         eprintln!("cached prefix decoded {prefix_samples} samples");
         assert!(prefix_samples > 44_100, "prefix must produce >1s of audio");
         let (mut base, _) = open_decoder(&partial, Some(key.clone())).expect("prefix decoder");
-        let mut splice = SpliceSource::new(base, pending, Some(key), ticket_slot.clone());
+        let mut splice = SpliceSource::new(base, pending, cache::audio(), Some(key), ticket_slot.clone());
         let mut total = 0;
         let mut peak = 0.0f32;
         for _ in 0..2_000_000 {
@@ -1184,14 +1198,15 @@ mod tests {
             }
         });
 
-        cache::audio().set_limit_mb(16);
-        let key = cache::audio().key("spotify:track:encrypted-splice-test", "best", "deezer");
-        cache::audio().remove_partial(&key);
+        let cache_dir = std::env::temp_dir().join(format!("rustify-splice-test-{}", cache::now_secs()));
+        let ac = AudioCache::for_test(cache_dir.clone(), 16);
+        let key = ac.key("spotify:track:encrypted-splice-test", "best", "deezer");
+        ac.remove_partial(&key);
         let prefix_len = 132 * 1024u64; // stripe-aligned, > MIN_PARTIAL_BYTES, mid-container
         {
             let (mut reader, ticket) = cache::CachedReader::new_tagged(
                 std::io::Cursor::new(plain[..prefix_len as usize].to_vec()),
-                cache::audio(),
+                &ac,
                 key.clone(),
                 &fp,
                 0,
@@ -1204,9 +1219,9 @@ mod tests {
                 panic!("decrypted prefix mismatch at {pos} (stripe {}): got {:02x?} want {:02x?}", pos / crate::http_stream::STRIPE, &buf[pos..pos+16], &plain[pos..pos+16]);
             }
             drop(reader);
-            ticket.keep_partial(cache::audio());
+            ticket.keep_partial(&ac);
         }
-        let (part_path, got_len, got_fp) = cache::audio().partial(&key).expect("cached prefix");
+        let (part_path, got_len, got_fp) = ac.partial(&key).expect("cached prefix");
         assert_eq!(got_len, prefix_len);
         assert_eq!(got_fp, fp);
 
@@ -1254,7 +1269,7 @@ mod tests {
             expected_fingerprint: fp,
         };
         let (base, _) = open_decoder(&partial, None).expect("prefix decoder");
-        let mut splice = SpliceSource::new(base, pending, Some(key.clone()), ticket_slot.clone());
+        let mut splice = SpliceSource::new(base, pending, &ac, Some(key.clone()), ticket_slot.clone());
         let spliced: Vec<f32> = splice.by_ref().collect();
         assert_eq!(spliced.len(), reference.len(), "handoff changed sample count");
         let mismatch = spliced
@@ -1264,12 +1279,72 @@ mod tests {
             .unwrap_or(spliced.len());
         assert_eq!(mismatch, spliced.len(), "sample mismatch at {mismatch}");
         let ticket = ticket_slot.lock().unwrap().take().expect("live cache ticket");
-        ticket.keep_partial(cache::audio());
-        let (part, len, _) = cache::audio().partial(&key).expect("appended full prefix");
+        ticket.keep_partial(&ac);
+        let (part, len, _) = ac.partial(&key).expect("appended full prefix");
         assert_eq!(len, plain.len() as u64);
         assert_eq!(fs::read(part).unwrap(), plain, "appended cache differs from stream");
-        cache::audio().remove_partial(&key);
         drop(server);
+        let _ = fs::remove_dir_all(cache_dir);
+    }
+
+    /// Seeking a fully cached song must never terminate the PCM stream.
+    #[test]
+    fn seek_cached_file_keeps_playing() {
+        use crate::visualizer::Spectrum;
+        use rodio::Source as _;
+        let frames = 44_100 * 4usize;
+        let data_len = frames * 4;
+        let mut wav = Vec::with_capacity(44 + data_len);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&44_100u32.to_le_bytes());
+        wav.extend_from_slice(&(44_100 * 4u32).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data_len as u32).to_le_bytes());
+        for i in 0..frames {
+            let s = ((i as f32 * 0.03).sin() * 20_000.0) as i16;
+            wav.extend_from_slice(&s.to_le_bytes());
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        let dir = std::env::temp_dir().join(format!("rustify-seek-test-{}", cache::now_secs()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("song.audio");
+        fs::write(&path, &wav).unwrap();
+        let src = AudioSource {
+            url: String::new(),
+            headers: Vec::new(),
+            via: Source::Deezer,
+            label: "cached song".into(),
+            deezer_id: None,
+            cached_path: Some(path),
+            fingerprint: None,
+        };
+        let (mut decoder, _) = open_decoder(&src, None).expect("open cached wav");
+        assert!(decoder.by_ref().take(64).count() > 0);
+        decoder
+            .try_seek(Duration::from_secs(1))
+            .expect("seeking a cached file must succeed");
+        assert!(decoder.by_ref().take(64).count() > 0, "playback stopped after seek");
+
+        // Exercise the same AudioTap -> PcmSource chain used by the player.
+        let (decoder, _) = open_decoder(&src, None).expect("open cached wav");
+        let tapped = AudioTap::new(decoder, Spectrum::default());
+        let mut pcm = PcmSource::spawn(Box::new(tapped));
+        assert!(pcm.next().is_some());
+        for pos in [Duration::from_secs(2), Duration::from_millis(500)] {
+            pcm.try_seek(pos).unwrap();
+            let samples: Vec<f32> = pcm.by_ref().take(4096).collect();
+            assert!(samples.len() > 1000, "playback stopped after seek to {pos:?}");
+            assert!(samples.iter().any(|s| s.abs() > 0.01), "silent after seek to {pos:?}");
+            assert!(pcm.seek_error().is_none());
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

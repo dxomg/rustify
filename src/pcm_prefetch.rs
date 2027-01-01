@@ -71,17 +71,34 @@ impl PcmSource {
             loop {
                 let mut s = lock.lock().unwrap();
                 if let Some(pos) = s.seek.take() {
-                    s.samples.clear();
-                    s.eof = false;
+                    let was_eof = s.eof;
                     s.seek_done = false;
                     drop(s);
-                    let res = decoder
-                        .try_seek(pos)
-                        .map_err(|e| Arc::new(io::Error::other(e.to_string()))
-                            as Arc<dyn std::error::Error + Send + Sync + 'static>);
+                    let res =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoder.try_seek(pos)));
+                    let res = match res {
+                        Ok(r) => r.map_err(|e| {
+                            Arc::new(io::Error::other(e.to_string()))
+                                as Arc<dyn std::error::Error + Send + Sync + 'static>
+                        }),
+                        Err(_) => Err(Arc::new(io::Error::other("decoder panicked during seek"))
+                            as Arc<dyn std::error::Error + Send + Sync + 'static>),
+                    };
                     let mut s = lock.lock().unwrap();
-                    s.samples.clear();
-                    s.seek_error = res.err();
+                    match res {
+                        Ok(()) => {
+                            s.samples.clear();
+                            s.eof = false;
+                            s.seek_error = None;
+                        }
+                        Err(e) => {
+                            // Never kill playback because a seek failed: keep the
+                            // existing decoder and buffered samples running.
+                            log::warn!("audio seek failed: {e}");
+                            s.eof = was_eof;
+                            s.seek_error = Some(e);
+                        }
+                    }
                     s.seek_done = true;
                     cv.notify_all();
                     continue;
@@ -145,6 +162,19 @@ impl PcmSource {
     }
 }
 
+impl PcmSource {
+    #[cfg(test)]
+    pub(crate) fn seek_error(&self) -> Option<String> {
+        self.state
+            .0
+            .lock()
+            .unwrap()
+            .seek_error
+            .as_ref()
+            .map(|e| e.to_string())
+    }
+}
+
 impl Drop for PcmSource {
     fn drop(&mut self) {
         // Signal the worker to exit; don't join here because `stop()` may run
@@ -200,16 +230,15 @@ impl Source for PcmSource {
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         // Hand the seek to the background worker without blocking the audio
-        // callback: clear buffered PCM immediately so no pre-seek audio plays,
-        // and let `rodio`'s TrackPosition update right away (keeping Discord /
-        // MPRIS timestamps in sync even when a Range seek takes a second).
+        // callback: `rodio`'s TrackPosition updates right away (keeping Discord /
+        // MPRIS timestamps in sync even when a Range seek takes a second), and
+        // the worker discards buffered PCM only once the decoder seek succeeds.
         let (lock, cv) = &*self.state;
         let mut s = lock.lock().unwrap();
         s.samples.clear();
         s.seek = Some(pos);
         s.seek_done = false;
         s.seek_error = None;
-        s.eof = false;
         cv.notify_one();
         Ok(())
     }
@@ -248,5 +277,53 @@ mod tests {
         pcm.try_seek(Duration::from_millis(500)).unwrap();
         let after = pcm.next().unwrap();
         assert!((after - 0.5).abs() < 0.001, "unexpected sample {after}");
+    }
+
+    #[test]
+    fn failed_seek_does_not_end_playback() {
+        struct NoSeek<S>(S);
+        impl<S: Iterator<Item = f32>> Iterator for NoSeek<S> {
+            type Item = f32;
+            fn next(&mut self) -> Option<f32> {
+                self.0.next()
+            }
+        }
+        impl<S: Source<Item = f32>> Source for NoSeek<S> {
+            fn current_span_len(&self) -> Option<usize> {
+                self.0.current_span_len()
+            }
+            fn channels(&self) -> std::num::NonZeroU16 {
+                self.0.channels()
+            }
+            fn sample_rate(&self) -> std::num::NonZeroU32 {
+                self.0.sample_rate()
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                self.0.total_duration()
+            }
+            fn try_seek(&mut self, _: Duration) -> Result<(), SeekError> {
+                Err(SeekError::NotSupported {
+                    underlying_source: "NoSeek",
+                })
+            }
+        }
+        let samples: Vec<f32> = (0..44_100 * 2).map(|i| i as f32 / 44_100.0).collect();
+        let buf = SamplesBuffer::new(
+            std::num::NonZeroU16::new(1).unwrap(),
+            std::num::NonZeroU32::new(44_100).unwrap(),
+            samples,
+        );
+        let mut pcm = PcmSource::spawn(Box::new(NoSeek(buf)));
+        assert_eq!(pcm.next(), Some(0.0));
+        pcm.try_seek(Duration::from_secs(1)).unwrap();
+        let after: Vec<f32> = pcm.by_ref().take(2000).collect();
+        assert_eq!(after.len(), 2000, "failed seek must not stop playback");
+        for _ in 0..50 {
+            if pcm.seek_error().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(pcm.seek_error().is_some());
     }
 }
