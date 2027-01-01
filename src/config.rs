@@ -84,7 +84,10 @@ impl AudioQuality {
     /// quality tiers for broader compatibility.
     pub fn ytdlp_format(self) -> &'static str {
         match self {
-            Self::Low => "worstaudio[acodec!=none]/worstaudio",
+            // `worstaudio[acodec!=none]` picks YouTube's HE-AAC (mp4a.40.5)
+            // stream, which Symphonia cannot decode. Prefer low-bitrate
+            // WebM/Opus (handled by our pure-Rust Opus decoder), then AAC-LC.
+            Self::Low => "worstaudio[ext=webm][acodec=opus]/worstaudio[acodec=mp4a.40.2]/bestaudio[ext=m4a]/bestaudio",
             Self::Medium => "bestaudio[abr<=130]/bestaudio[ext=m4a]/bestaudio",
             Self::High => "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
             Self::Best => "bestaudio/bestaudio[ext=m4a]",

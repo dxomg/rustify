@@ -202,6 +202,43 @@ impl Seek for AudioInput {
     }
 }
 
+/// Source wrapper that replays samples pulled during format probing.
+struct Prefixed {
+    prefix: std::vec::IntoIter<f32>,
+    inner: Box<dyn Source<Item = f32> + Send>,
+}
+
+impl Iterator for Prefixed {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.prefix.next().or_else(|| self.inner.next())
+    }
+}
+
+impl Source for Prefixed {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> std::num::NonZeroU16 {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> std::num::NonZeroU32 {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        self.prefix = Vec::new().into_iter();
+        self.inner.try_seek(pos)
+    }
+}
+
 /// Create a decoder for `source` (WebM/Opus or anything Symphonia supports),
 /// optionally mirroring the stream into the song cache.
 fn open_decoder(
@@ -219,14 +256,24 @@ fn open_decoder(
         builder = builder.with_byte_len(len);
     }
     match builder.build() {
-        Ok(decoder) => Ok((Box::new(decoder), ticket)),
-        Err(rodio::decoder::DecoderError::UnrecognizedFormat) => {
-            // Retry as WebM/Opus with a fresh input.
-            let (input, total, ticket) = reopen_input(source, None)?;
-            Ok((Box::new(WebmOpusSource::open(input, total)?), ticket))
+        Ok(mut decoder) => {
+            // Some codecs (e.g. HE-AAC / mp4a.40.5) are recognized by the
+            // demuxer but yield zero PCM samples. Detect that here so we can
+            // fall back to the WebM/Opus decoder instead of "playing" silence.
+            let mut first = Vec::with_capacity(256);
+            for sample in decoder.by_ref().take(256) {
+                first.push(sample);
+            }
+            if !first.is_empty() {
+                return Ok((Box::new(Prefixed { prefix: first.into_iter(), inner: Box::new(decoder) }), ticket));
+            }
         }
-        Err(err) => Err(err.into()),
+        Err(rodio::decoder::DecoderError::UnrecognizedFormat) => {}
+        Err(err) => return Err(err.into()),
     }
+    // Retry as WebM/Opus with a fresh input.
+    let (input, total, ticket) = reopen_input(source, None)?;
+    Ok((Box::new(WebmOpusSource::open(input, total)?), ticket))
 }
 
 fn reopen_input(
@@ -583,6 +630,62 @@ mod tests {
                 }
                 Err(e) => panic!("decode failed: {e}"),
             };
+        let samples: Vec<f32> = playable.by_ref().take(48000 * 2).collect();
+        let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        eprintln!("decoded {} samples, peak={peak}", samples.len());
+        assert!(samples.len() >= 4800, "should decode samples");
+        assert!(peak > 0.001, "decoded audio should be non-silent");
+    }
+
+    #[test]
+    #[ignore = "requires network access and yt-dlp"]
+    fn streams_and_decodes_ytm_low_quality() {
+        use crate::config::{AudioQuality, Config};
+
+        let cfg = Config {
+            audio_quality: AudioQuality::Low,
+            ..Default::default()
+        };
+        let bin = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(crate::sources::ytdlp_binary(&cfg))
+            .unwrap();
+        let out = std::process::Command::new(bin)
+            .args([
+                "--no-playlist",
+                "--no-warnings",
+                "-f",
+                AudioQuality::Low.ytdlp_format(),
+                "-j",
+                "ytsearch1:Daft Punk - Around the World",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let info: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let headers = info["http_headers"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let source = AudioSource {
+            url: info["url"].as_str().unwrap().to_string(),
+            headers,
+            via: Source::Ytm,
+            label: format!("YouTube Music audio ({})", info["ext"].as_str().unwrap_or("?")),
+            deezer_id: None,
+            cached_path: None,
+        };
+        eprintln!(
+            "low format: {} {} {}",
+            source.label,
+            info["acodec"].as_str().unwrap_or("?"),
+            info["abr"].as_f64().unwrap_or(0.0)
+        );
+        let (mut playable, _) = open_decoder(&source, None).expect("valid low-quality YTM audio");
         let samples: Vec<f32> = playable.by_ref().take(48000 * 2).collect();
         let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         eprintln!("decoded {} samples, peak={peak}", samples.len());
