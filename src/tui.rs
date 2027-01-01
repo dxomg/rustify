@@ -833,11 +833,18 @@ impl App {
     }
 
     fn refresh_liked(&self, tx: &mpsc::UnboundedSender<Msg>) {
-        let uris: Vec<String> = if self.pane == Pane::Queue {
+        let mut uris: Vec<String> = if self.pane == Pane::Queue {
             self.queue.iter().take(50).map(|t| t.uri.clone()).collect()
         } else {
             self.tracks.iter().take(50).map(|t| t.uri.clone()).collect()
         };
+        // Always include the current track so the now-playing heart is accurate
+        // even when resuming a song that isn't in the visible list.
+        if let Some(np) = &self.now_playing {
+            if !uris.contains(&np.uri) {
+                uris.push(np.uri.clone());
+            }
+        }
         if uris.is_empty() {
             return;
         }
@@ -1267,6 +1274,7 @@ impl App {
         self.resolving = true;
         self.now_playing = Some(track.clone());
         self.presence_anchor = None;
+        self.refresh_liked(&tx);
         self.audio_label = "resolving…".to_string();
         self.lyrics = None;
         self.player.stop();
@@ -3829,7 +3837,11 @@ fn draw_player_bar(f: &mut Frame, app: &mut App, area: Rect) {
         ])
         .split(parts[1]);
 
-    let badge = if app.now_playing.is_some() {
+    let badge = if app
+        .now_playing
+        .as_ref()
+        .is_some_and(|t| app.liked.contains(&t.uri))
+    {
         format!(" {}", ic.liked)
     } else {
         String::new()
