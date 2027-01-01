@@ -156,7 +156,7 @@ impl SettingsTab {
             Self::Theme => 10,
             Self::Lyrics => 12,
             Self::Audio => 8,
-            Self::Ui => 4,
+            Self::Ui => 5,
             Self::Cache => 4,
             Self::Integrations => 2,
             Self::Keys => Action::ALL.len(),
@@ -230,6 +230,7 @@ fn row(cfg: &Config, tab: SettingsTab, idx: usize) -> Option<(String, String, Op
             1 => ("mouse support".into(), on_off(cfg.ui.mouse), None),
             2 => ("status bar".into(), on_off(cfg.ui.show_status_bar), None),
             3 => ("help hint".into(), on_off(cfg.ui.show_help_hint), None),
+            4 => ("Spotify recommendations".into(), on_off(cfg.ui.show_recommendations), None),
             _ => return None,
         },
         SettingsTab::Cache => match idx {
@@ -385,6 +386,7 @@ pub fn cycle(cfg: &mut Config, tab: SettingsTab, idx: usize, dir: i32) -> Option
                 1 => u.mouse = !u.mouse,
                 2 => u.show_status_bar = !u.show_status_bar,
                 3 => u.show_help_hint = !u.show_help_hint,
+                4 => u.show_recommendations = !u.show_recommendations,
                 _ => {}
             }
             None

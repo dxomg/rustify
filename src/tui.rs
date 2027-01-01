@@ -36,7 +36,7 @@ use crate::{
     rich_presence::{PresenceState, RichPresence},
     settings_ui::{self, SettingsState, TextField},
     sources::{self, AudioSource},
-    spotify::{AlbumView, ArtistView, Spotify, SpotifyError, TrackInfo},
+    spotify::{AlbumView, ArtistView, Discovery, Spotify, SpotifyError, TrackInfo},
     theme::ThemeColors,
 };
 
@@ -53,6 +53,7 @@ enum Msg {
     Albums(Vec<(String, String)>),
     ArtistDetail(ArtistView),
     AlbumDetail(AlbumView),
+    Discovery(Discovery),
     Radio(String, Vec<TrackInfo>),
     LikedStatus(Vec<String>, Vec<bool>),
     Op(String),
@@ -67,6 +68,7 @@ enum Msg {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Home,
+    Discover,
     Search,
     Playlists,
     PlaylistTracks,
@@ -146,6 +148,10 @@ enum MenuTarget {
         uri: String,
         is_artist: bool,
     },
+    DiscoveryItem {
+        name: String,
+        uri: String,
+    },
     NowPlaying {
         track: TrackInfo,
     },
@@ -155,7 +161,9 @@ impl MenuTarget {
     fn title(&self) -> String {
         match self {
             Self::Track { track, .. } | Self::NowPlaying { track } => track.name.clone(),
-            Self::Playlist { name, .. } | Self::Collection { name, .. } => name.clone(),
+            Self::Playlist { name, .. }
+            | Self::Collection { name, .. }
+            | Self::DiscoveryItem { name, .. } => name.clone(),
         }
     }
 }
@@ -171,6 +179,16 @@ enum Overlay {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pane {
     List,
+    Queue,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ChipTarget {
+    #[default]
+    Home,
+    Discover,
+    Search,
+    Playlists,
     Queue,
 }
 
@@ -190,9 +208,18 @@ struct LayoutRects {
     /// Exact quick-access card grid area (excluding the Home heading).
     home_grid: Rect,
     /// Clickable navigation shortcuts in the left rail.
-    nav_menu: [Rect; 6],
+    nav_menu: [Rect; 8],
+    nav_views: [Option<View>; 8],
+    nav_len: usize,
+    /// Clickable "+ New playlist" line in the left rail.
+    btn_new_playlist: Rect,
     /// Clickable filter/view chips above the center content.
-    chips: [Rect; 4],
+    chips: [Rect; 5],
+    chip_targets: [ChipTarget; 5],
+    chip_len: usize,
+    /// Clickable "For You" section tabs.
+    discover_tabs: [Rect; 12],
+    discover_tab_len: usize,
     /// Bottom player bar.
     player_bar: Rect,
     /// Right "Now Playing / Lyrics preview" sidebar.
@@ -287,6 +314,9 @@ struct App {
     albums: Vec<(String, String)>,
     artist_view: Option<ArtistView>,
     album_view: Option<AlbumView>,
+    discovery: Discovery,
+    discover_section: usize,
+    discover_selected: usize,
     artist_tab: bool, // false = Top Tracks, true = Albums
     artist_albums_state: ListState,
     liked: HashSet<String>,
@@ -389,6 +419,9 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         albums: Vec::new(),
         artist_view: None,
         album_view: None,
+        discovery: Discovery::default(),
+        discover_section: 0,
+        discover_selected: 0,
         artist_tab: false,
         artist_albums_state: ListState::default(),
         liked: HashSet::new(),
@@ -572,6 +605,78 @@ impl App {
         });
     }
 
+    fn load_discovery(&mut self, tx: mpsc::UnboundedSender<Msg>) {
+        let spotify = self.spotify.clone();
+        self.view = View::Discover;
+        self.pane = Pane::List;
+        self.status = "Loading For You…".into();
+        self.spawn(tx, move || async move {
+            spotify
+                .home_feed()
+                .await
+                .map(Msg::Discovery)
+                .map_err(|e| format!("For You: {e}"))
+        });
+    }
+
+    /// Open any Spotify collection URI (playlist, album, or artist).
+    fn open_uri(&mut self, tx: mpsc::UnboundedSender<Msg>, uri: String) {
+        if uri.starts_with("spotify:playlist:") {
+            if let Some(pos) = self.playlists.iter().position(|(_, u)| *u == uri) {
+                self.open_playlist_index(tx, pos);
+                return;
+            }
+            let name = self
+                .discovery
+                .items
+                .iter()
+                .find(|it| it.uri == uri)
+                .map(|it| it.name.clone())
+                .unwrap_or_else(|| "Playlist".into());
+            self.view = View::PlaylistTracks;
+            self.playlist_name = name.clone();
+            self.current_playlist_uri = Some(uri.clone());
+            self.status = format!("Loading playlist “{name}”…");
+            let spotify = self.spotify.clone();
+            let uri_for_msg = uri.clone();
+            self.spawn(tx, move || async move {
+                spotify
+                    .playlist_tracks(&uri)
+                    .await
+                    .map(|tracks| Msg::PlaylistTracks(name, Some(uri_for_msg), tracks))
+                    .map_err(|e| format!("playlist: {e}"))
+            });
+        } else if uri.starts_with("spotify:artist:") {
+            self.open_artist(tx, uri);
+        } else if uri.starts_with("spotify:album:") {
+            self.open_album(tx, uri);
+        }
+    }
+
+    fn discover_item(&self) -> Option<&crate::spotify::DiscoveryItem> {
+        self.discovery
+            .sections
+            .get(self.discover_section)
+            .and_then(|s| s.items.get(self.discover_selected))
+    }
+
+    fn open_discover_selected(&mut self, tx: mpsc::UnboundedSender<Msg>) {
+        if let Some(item) = self.discover_item().cloned() {
+            self.open_uri(tx, item.uri);
+        }
+    }
+
+    fn switch_discover_section(&mut self, delta: isize) {
+        let len = self.discovery.sections.len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.discover_section as isize + delta).rem_euclid(len as isize) as usize;
+        self.discover_section = next;
+        self.discover_selected = 0;
+        self.status = format!("For You — {}", self.discovery.sections[next].title);
+    }
+
     fn open_artist(&mut self, tx: mpsc::UnboundedSender<Msg>, uri: String) {
         let spotify = self.spotify.clone();
         self.detail_uri = Some(uri.clone());
@@ -622,6 +727,7 @@ impl App {
         cache::meta().invalidate(None);
         self.status = "Refreshing Spotify metadata…".into();
         match self.view {
+            View::Discover => self.load_discovery(tx),
             View::Artists => self.load_artists(tx),
             View::Albums => self.load_albums(tx),
             View::Artist => {
@@ -835,7 +941,9 @@ impl App {
                 MenuAction::RenamePlaylist,
                 MenuAction::DeletePlaylist,
             ],
-            MenuTarget::Collection { .. } => vec![MenuAction::OpenCollection],
+            MenuTarget::Collection { .. } | MenuTarget::DiscoveryItem { .. } => {
+                vec![MenuAction::OpenCollection, MenuAction::CreatePlaylist]
+            }
             MenuTarget::NowPlaying { track } => {
                 let mut items = vec![MenuAction::ToggleLyrics];
                 items.push(if self.liked.contains(&track.uri) {
@@ -873,6 +981,11 @@ impl App {
                 idx: self.selected(),
                 from_queue: self.pane == Pane::Queue,
                 in_current_playlist: self.current_playlist_uri.is_some(),
+            })
+        } else if self.view == View::Discover && self.pane == Pane::List {
+            self.discover_item().cloned().map(|it| MenuTarget::DiscoveryItem {
+                name: it.name,
+                uri: it.uri,
             })
         } else if matches!(self.view, View::Home | View::Playlists) && self.pane == Pane::List {
             self.playlists
@@ -1050,6 +1163,7 @@ impl App {
                         self.open_album(tx, uri);
                     }
                 }
+                MenuTarget::DiscoveryItem { uri, .. } => self.open_uri(tx, uri),
                 _ => {}
             },
             MenuAction::CreatePlaylist => {
@@ -1285,6 +1399,20 @@ impl App {
 
     fn move_selection(&mut self, delta: isize) {
         let (len, state) = match self.pane {
+            Pane::List if self.view == View::Discover => {
+                let len = self
+                    .discovery
+                    .sections
+                    .get(self.discover_section)
+                    .map(|s| s.items.len())
+                    .unwrap_or(0);
+                if len == 0 {
+                    return;
+                }
+                let cur = self.discover_selected as isize;
+                self.discover_selected = (cur + delta).clamp(0, len as isize - 1) as usize;
+                return;
+            }
             Pane::List if self.view == View::Artist && self.artist_tab => (
                 self.artist_view.as_ref().map(|v| v.albums.len()).unwrap_or(0),
                 &mut self.artist_albums_state,
@@ -1316,6 +1444,7 @@ impl App {
                 self.play_current(tx);
             }
             Pane::List => match self.view {
+                View::Discover => self.open_discover_selected(tx),
                 View::Home | View::Playlists => self.open_playlist(tx),
                 View::Artists => {
                     if let Some((_, uri)) = self.artists.get(self.selected()).cloned() {
@@ -1370,6 +1499,19 @@ impl App {
             return Some(MenuTarget::Playlist { name, uri });
         }
         if r.contains(r.home_grid, col, row) && self.pane != Pane::Queue {
+            if self.view == View::Discover {
+                let section = self.discovery.sections.get(self.discover_section)?;
+                let idx = grid_index_at(
+                    r.home_grid,
+                    col,
+                    row,
+                    section.items.len(),
+                    App::home_grid_columns(r.home_grid.width),
+                    4,
+                )?;
+                let item = section.items.get(idx)?.clone();
+                return Some(MenuTarget::DiscoveryItem { name: item.name, uri: item.uri });
+            }
             let idx = grid_index_at(
                 r.home_grid,
                 col,
@@ -1571,17 +1713,41 @@ impl App {
                     self.play_next(tx);
                     return;
                 }
+                if r.contains(r.btn_new_playlist, col, row) {
+                    self.overlay = Some(Overlay::Text {
+                        kind: TextPrompt::CreatePlaylist,
+                        value: String::new(),
+                    });
+                    return;
+                }
                 // Clickable navigation shortcuts.
-                for (i, rect) in r.nav_menu.iter().enumerate() {
-                    if r.contains(*rect, col, row) {
-                        self.switch_view(i, true, tx);
+                for i in 0..r.nav_len {
+                    if r.contains(r.nav_menu[i], col, row) {
+                        match r.nav_views[i] {
+                            Some(view) => self.switch_to_view(view, tx),
+                            None => {
+                                self.pane = Pane::Queue;
+                                self.status = "Queue".into();
+                            }
+                        }
+                        return;
+                    }
+                }
+                // Clickable "For You" section tabs.
+                for i in 0..r.discover_tab_len {
+                    if self.view == View::Discover && r.contains(r.discover_tabs[i], col, row) {
+                        self.discover_section = i;
+                        self.discover_selected = 0;
+                        if let Some(s) = self.discovery.sections.get(i) {
+                            self.status = format!("For You — {}", s.title);
+                        }
                         return;
                     }
                 }
                 // Clickable filter/view chips.
-                for (i, rect) in r.chips.iter().enumerate() {
-                    if r.contains(*rect, col, row) {
-                        self.switch_view(i, false, tx);
+                for i in 0..r.chip_len {
+                    if r.contains(r.chips[i], col, row) {
+                        self.activate_chip(r.chip_targets[i], tx);
                         return;
                     }
                 }
@@ -1603,17 +1769,36 @@ impl App {
                     }
                     return;
                 }
-                if in_grid && self.view == View::Home && self.pane != Pane::Queue {
+                if in_grid
+                    && matches!(self.view, View::Home | View::Discover)
+                    && self.pane != Pane::Queue
+                {
                     self.pane = Pane::List;
+                    let (len, card_h) = if self.view == View::Discover {
+                        (
+                            self.discovery
+                                .sections
+                                .get(self.discover_section)
+                                .map(|s| s.items.len())
+                                .unwrap_or(0),
+                            4,
+                        )
+                    } else {
+                        (self.playlists.len(), 4)
+                    };
                     if let Some(idx) = grid_index_at(
                         r.home_grid,
                         col,
                         row,
-                        self.playlists.len(),
+                        len,
                         App::home_grid_columns(r.home_grid.width),
-                        4,
+                        card_h,
                     ) {
-                        self.list_state.select(Some(idx));
+                        if self.view == View::Discover {
+                            self.discover_selected = idx;
+                        } else {
+                            self.list_state.select(Some(idx));
+                        }
                         self.activate(tx);
                         return;
                     }
@@ -1635,6 +1820,18 @@ impl App {
                             list_index_at(r.main_rows, self.artist_albums_state.offset(), row, len)
                         {
                             self.artist_albums_state.select(Some(idx));
+                            self.activate(tx);
+                        }
+                    } else if self.view == View::Discover {
+                        self.pane = Pane::List;
+                        let len = self
+                            .discovery
+                            .sections
+                            .get(self.discover_section)
+                            .map(|s| s.items.len())
+                            .unwrap_or(0);
+                        if let Some(idx) = list_index_at(r.main_rows, 0, row, len) {
+                            self.discover_selected = idx;
                             self.activate(tx);
                         }
                     } else {
@@ -1664,32 +1861,50 @@ impl App {
         }
     }
 
-    fn switch_view(
-        &mut self,
-        idx: usize,
-        search_focuses_input: bool,
-        tx: mpsc::UnboundedSender<Msg>,
-    ) {
-        match idx {
-            0 => {
+    fn switch_to_view(&mut self, view: View, tx: mpsc::UnboundedSender<Msg>) {
+        match view {
+            View::Home => {
                 self.view = View::Home;
                 self.pane = Pane::List;
+                self.status = "Home".into();
             }
-            1 => {
-                if search_focuses_input {
-                    self.editing = true;
-                } else {
-                    self.view = View::Search;
-                    self.pane = Pane::List;
-                }
+            View::Discover => self.load_discovery(tx),
+            View::Search => {
+                self.view = View::Search;
+                self.pane = Pane::List;
+                self.status = "Search results".into();
             }
-            2 => {
+            View::Playlists => {
                 self.view = View::Playlists;
                 self.pane = Pane::List;
+                self.status = "Playlists".into();
             }
-            3 => self.pane = Pane::Queue,
-            4 => self.load_artists(tx),
-            _ => self.load_albums(tx),
+            View::Artists => self.load_artists(tx),
+            View::Albums => self.load_albums(tx),
+            _ => {}
+        }
+    }
+
+    fn activate_chip(&mut self, target: ChipTarget, tx: mpsc::UnboundedSender<Msg>) {
+        match target {
+            ChipTarget::Home => {
+                self.view = View::Home;
+                self.pane = Pane::List;
+                self.status = "Home".into();
+            }
+            ChipTarget::Discover => self.load_discovery(tx),
+            ChipTarget::Search => {
+                self.editing = true;
+            }
+            ChipTarget::Playlists => {
+                self.view = View::Playlists;
+                self.pane = Pane::List;
+                self.status = "Playlists".into();
+            }
+            ChipTarget::Queue => {
+                self.pane = Pane::Queue;
+                self.status = "Queue".into();
+            }
         }
     }
 
@@ -1727,6 +1942,7 @@ impl App {
                 | Msg::Albums(_)
                 | Msg::ArtistDetail(_)
                 | Msg::AlbumDetail(_)
+                | Msg::Discovery(_)
                 | Msg::Radio(_, _)
                 | Msg::LikedStatus(_, _)
                 | Msg::Op(_)
@@ -1842,6 +2058,28 @@ impl App {
                 self.list_state.select(Some(0));
                 self.status = format!("Album “{}”", self.detail_title);
                 self.refresh_liked(tx);
+            }
+            Msg::Discovery(d) => {
+                self.loading = false;
+                self.discovery = d;
+                self.discover_section = self
+                    .discovery
+                    .sections
+                    .iter()
+                    .position(|s| {
+                        let t = s.title.to_ascii_lowercase();
+                        t.contains("made for") || t.contains("top mixes")
+                    })
+                    .unwrap_or(0);
+                self.discover_selected = 0;
+                self.view = View::Discover;
+                self.pane = Pane::List;
+                self.status = format!(
+                    "{} — {} section(s), {} mix(es) & recommendation(s)",
+                    self.discovery.greeting,
+                    self.discovery.sections.len(),
+                    self.discovery.items.len()
+                );
             }
             Msg::Radio(title, tracks) => {
                 self.loading = false;
@@ -1969,6 +2207,9 @@ impl App {
         }
         if (self.cfg.volume - prev_volume).abs() > f32::EPSILON {
             self.player.set_volume(self.cfg.volume);
+        }
+        if !self.cfg.ui.show_recommendations && self.view == View::Discover {
+            self.view = View::Home;
         }
         self.reload_theme();
         self.save_cfg();
@@ -2295,6 +2536,14 @@ impl App {
                 self.pane = Pane::List;
                 self.status = "Home".into();
             }
+            Some(Action::ViewDiscover) => {
+                if self.cfg.ui.show_recommendations {
+                    self.load_discovery(tx);
+                } else {
+                    self.status = "Spotify recommendations are disabled in settings".into();
+                    self.status_error = true;
+                }
+            }
             Some(Action::ViewSearch) => {
                 self.view = View::Search;
                 self.pane = Pane::List;
@@ -2445,6 +2694,18 @@ impl App {
             None => {
                 // Built-in conveniences that are not rebindable actions.
                 match key.code {
+                    KeyCode::Left if self.view == View::Discover && self.pane == Pane::List => {
+                        self.switch_discover_section(-1);
+                    }
+                    KeyCode::Right if self.view == View::Discover && self.pane == Pane::List => {
+                        self.switch_discover_section(1);
+                    }
+                    KeyCode::Char('[') if self.view == View::Discover => {
+                        self.switch_discover_section(-1);
+                    }
+                    KeyCode::Char(']') if self.view == View::Discover => {
+                        self.switch_discover_section(1);
+                    }
                     KeyCode::Char('j') => self.move_selection(1),
                     KeyCode::Char('k') => self.move_selection(-1),
                     KeyCode::Char('=') => {
@@ -2533,9 +2794,23 @@ fn draw(f: &mut Frame, app: &mut App) {
 fn draw_nav(f: &mut Frame, app: &mut App, area: Rect) {
     let colors = app.colors.clone();
     let ic = *icons::icons();
+    let mut nav_items: Vec<(Option<View>, String, &'static str)> = vec![
+        (Some(View::Home), app.cfg.keys.view_home.clone(), "Home"),
+    ];
+    if app.cfg.ui.show_recommendations {
+        nav_items.push((Some(View::Discover), app.cfg.keys.view_discover.clone(), "For You"));
+    }
+    nav_items.extend([
+        (Some(View::Search), app.cfg.keys.search.clone(), "Search"),
+        (Some(View::Playlists), app.cfg.keys.view_playlists.clone(), "Playlists"),
+        (None, app.cfg.keys.view_queue.clone(), "Queue"),
+        (Some(View::Artists), app.cfg.keys.view_artists.clone(), "Artists"),
+        (Some(View::Albums), app.cfg.keys.view_albums.clone(), "Albums"),
+    ]);
+    let nav_height = (nav_items.len() + 4) as u16; // borders + brand + items + new-playlist button
     let parts = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(10), Constraint::Min(3)])
+        .constraints([Constraint::Length(nav_height), Constraint::Min(3)])
         .split(area);
     let mut lines = vec![Line::from(vec![
         Span::styled(
@@ -2547,16 +2822,10 @@ fn draw_nav(f: &mut Frame, app: &mut App, area: Rect) {
         ),
         Span::styled(format!(" {}", ic.brand), Style::default().fg(colors.accent)),
     ])];
-    let nav_items: [(Option<View>, String, &str); 6] = [
-        (Some(View::Home), app.cfg.keys.view_home.clone(), "Home"),
-        (Some(View::Search), app.cfg.keys.search.clone(), "Search"),
-        (Some(View::Playlists), app.cfg.keys.view_playlists.clone(), "Playlists"),
-        (None, app.cfg.keys.view_queue.clone(), "Queue"),
-        (Some(View::Artists), app.cfg.keys.view_artists.clone(), "Artists"),
-        (Some(View::Albums), app.cfg.keys.view_albums.clone(), "Albums"),
-    ];
+    app.rects.nav_len = nav_items.len().min(8);
     for (i, (view, key, label)) in nav_items.into_iter().enumerate() {
         let active = match view {
+            Some(View::Discover) => app.pane == Pane::List && app.view == View::Discover,
             Some(v) => app.pane == Pane::List && (app.view == v || matches!(
                 (v, app.view),
                 (View::Playlists, View::PlaylistTracks)
@@ -2573,18 +2842,29 @@ fn draw_nav(f: &mut Frame, app: &mut App, area: Rect) {
         let key = crate::config::parse_key(&key)
             .map(crate::config::key_name)
             .unwrap_or(key);
-        // Brand occupies inner row 0; nav items follow on rows 1..=4.
+        // Brand occupies inner row 0; nav items follow on rows 1..=N.
         app.rects.nav_menu[i] = Rect {
             x: parts[0].x.saturating_add(1),
             y: parts[0].y.saturating_add(2 + i as u16),
             width: parts[0].width.saturating_sub(2),
             height: 1,
         };
+        app.rects.nav_views[i] = view;
         lines.push(Line::from(vec![
             Span::styled(format!(" {key:<6}"), Style::default().fg(colors.dim)),
             Span::styled(label, style),
         ]));
     }
+    app.rects.btn_new_playlist = Rect {
+        x: parts[0].x.saturating_add(1),
+        y: parts[0].y.saturating_add(2 + app.rects.nav_len as u16),
+        width: parts[0].width.saturating_sub(2),
+        height: 1,
+    };
+    lines.push(Line::from(Span::styled(
+        " + New playlist",
+        Style::default().fg(colors.info).add_modifier(Modifier::BOLD),
+    )));
     f.render_widget(
         Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" Nav ")),
         parts[0],
@@ -2653,18 +2933,23 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(search, parts[0]);
 
     // Filter / view chips, with exact clickable rects.
-    let chips = [
-        ("All", app.view == View::Home && app.pane == Pane::List),
-        ("Music", matches!(app.view, View::Search | View::PlaylistTracks)),
-        ("Playlists", app.view == View::Playlists),
-        ("Queue", app.pane == Pane::Queue),
+    let mut chips: Vec<(&'static str, bool, ChipTarget)> = vec![
+        ("All", app.view == View::Home && app.pane == Pane::List, ChipTarget::Home),
     ];
+    if app.cfg.ui.show_recommendations {
+        chips.push(("For You", app.view == View::Discover && app.pane == Pane::List, ChipTarget::Discover));
+    }
+    chips.push(("Search", app.view == View::Search && app.pane == Pane::List, ChipTarget::Search));
+    chips.push(("Playlists", app.view == View::Playlists, ChipTarget::Playlists));
+    chips.push(("Queue", app.pane == Pane::Queue, ChipTarget::Queue));
     let mut spans = vec![Span::raw(" ")];
     let mut x = parts[1].x.saturating_add(1);
-    for (i, (label, active)) in chips.into_iter().enumerate() {
+    app.rects.chip_len = chips.len().min(5);
+    for (i, (label, active, target)) in chips.into_iter().enumerate() {
         let text = format!(" {label} ");
         let w = text.len() as u16;
         app.rects.chips[i] = Rect { x, y: parts[1].y, width: w, height: 1 };
+        app.rects.chip_targets[i] = target;
         spans.push(Span::styled(
             text,
             if active {
@@ -2682,6 +2967,7 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
     let content = content_block.inner(parts[2]);
     app.rects.main_rows = content;
     app.rects.home_grid = Rect::default();
+    app.rects.discover_tab_len = 0;
     f.render_widget(content_block, parts[2]);
 
     if app.pane == Pane::Queue {
@@ -2689,6 +2975,7 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         match app.view {
             View::Home => draw_home(f, app, content),
+            View::Discover => draw_discover(f, app, content),
             View::Playlists => draw_playlists_view(f, app, content),
             View::Artists => {
                 let title = format!(" Followed Artists ({}) ", app.artists.len());
@@ -2756,6 +3043,10 @@ fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
         Span::styled("Good ", Style::default().fg(colors.fg)),
         Span::styled("evening", Style::default().fg(colors.accent).add_modifier(Modifier::BOLD)),
         Span::styled("  —  Quick access", Style::default().fg(colors.muted)),
+        Span::styled(
+            format!("   + New playlist ({})", app.cfg.keys.create_playlist),
+            Style::default().fg(colors.info),
+        ),
     ]);
     f.render_widget(Paragraph::new(header), Rect { x: area.x, y: area.y, width: area.width, height: 1 });
     let grid_area = Rect {
@@ -2848,6 +3139,126 @@ fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
+/// Spotify's "For You" view: Made For You (Daily Mixes), Your top mixes, etc.
+fn draw_discover(f: &mut Frame, app: &mut App, area: Rect) {
+    let colors = app.colors.clone();
+    let ic = *icons::icons();
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let header = Line::from(vec![
+        Span::styled(
+            format!(" {}", app.discovery.greeting),
+            Style::default().fg(colors.fg).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" — For You", Style::default().fg(colors.accent).add_modifier(Modifier::BOLD)),
+        Span::styled("  (←/→ switch sections · click a mix to open)", Style::default().fg(colors.muted)),
+    ]);
+    f.render_widget(header, Rect { x: area.x, y: area.y, width: area.width, height: 1 });
+
+    // Horizontal section tabs ("Made For You", "Your top mixes", ...).
+    let tabs_y = area.y.saturating_add(1);
+    let mut spans = vec![Span::raw(" ")];
+    let mut x = area.x.saturating_add(1);
+    let max_tabs = app.discovery.sections.len().min(app.rects.discover_tabs.len());
+    app.rects.discover_tab_len = 0;
+    for (i, s) in app.discovery.sections.iter().take(max_tabs).enumerate() {
+        let label = format!(" {} ", truncate(&s.title, 22));
+        let w = label.chars().count() as u16;
+        if x.saturating_add(w) > area.x.saturating_add(area.width) {
+            break;
+        }
+        let active = i == app.discover_section;
+        app.rects.discover_tabs[i] = Rect { x, y: tabs_y, width: w, height: 1 };
+        app.rects.discover_tab_len = i + 1;
+        spans.push(Span::styled(
+            label,
+            if active {
+                Style::default().fg(colors.on_accent).bg(colors.accent).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(colors.dim).bg(colors.bar_bg)
+            },
+        ));
+        spans.push(Span::raw(" "));
+        x = x.saturating_add(w.saturating_add(1));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), Rect { x: area.x, y: tabs_y, width: area.width, height: 1 });
+
+    let grid_area = Rect {
+        x: area.x,
+        y: area.y.saturating_add(2),
+        width: area.width,
+        height: area.height.saturating_sub(2),
+    };
+    app.rects.home_grid = grid_area;
+    let Some(section) = app.discovery.sections.get(app.discover_section) else {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " No recommendations available — check your Spotify connection.",
+                Style::default().fg(colors.muted),
+            ))),
+            grid_area,
+        );
+        return;
+    };
+    let cols = App::home_grid_columns(grid_area.width).max(1);
+    let card_h = 4u16;
+    let max_cards = ((grid_area.height / card_h) as usize * cols).min(section.items.len());
+    let card_w = grid_area.width / cols as u16;
+    let selected = app.discover_selected;
+    let palette = [colors.accent, colors.highlight, colors.info, colors.muted, colors.bar_bg];
+
+    for idx in 0..max_cards {
+        let col = (idx % cols) as u16;
+        let row = (idx / cols) as u16;
+        let card = Rect {
+            x: grid_area.x.saturating_add(col.saturating_mul(card_w)),
+            y: grid_area.y.saturating_add(row.saturating_mul(card_h)),
+            width: card_w.saturating_sub(1),
+            height: card_h,
+        };
+        if card.width < 6 || card.height < 2 {
+            continue;
+        }
+        let item = &section.items[idx];
+        let active = idx == selected;
+        let tile_color = palette[idx % palette.len()];
+        let bg = if active { colors.bar_bg } else { Color::Reset };
+        let icon = ic.playlist;
+        let cover = Line::from(vec![
+            Span::styled(
+                format!(" {:>3} ", icon),
+                Style::default().fg(colors.on_accent).bg(tile_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {}", truncate(&item.name, card.width.saturating_sub(8) as usize)),
+                Style::default().fg(if active { colors.accent } else { colors.fg }).bg(bg),
+            ),
+        ]);
+        let kind = if item.uri.starts_with("spotify:artist:") {
+            "Artist"
+        } else if item.uri.starts_with("spotify:album:") {
+            "Album"
+        } else {
+            "Mix / Playlist"
+        };
+        let sub = Line::from(Span::styled(
+            format!("  {kind}"),
+            Style::default().fg(colors.dim).bg(bg),
+        ));
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(if active {
+                Style::default().fg(colors.accent)
+            } else {
+                Style::default().fg(colors.dim)
+            });
+        let inner = block.inner(card);
+        f.render_widget(block, card);
+        f.render_widget(Paragraph::new(vec![cover, sub]), inner);
+    }
+}
+
 fn draw_playlists_view(f: &mut Frame, app: &mut App, area: Rect) {
     let colors = app.colors.clone();
     let ic = *icons::icons();
@@ -2860,7 +3271,7 @@ fn draw_playlists_view(f: &mut Frame, app: &mut App, area: Rect) {
     app.rects.main_rows = rows;
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            format!(" Playlists ({}) ", app.playlists.len()),
+            format!(" Playlists ({})  —  + New playlist ({}) ", app.playlists.len(), app.cfg.keys.create_playlist),
             Style::default().fg(colors.accent).add_modifier(Modifier::BOLD),
         ))),
         Rect { x: area.x, y: area.y, width: area.width, height: 1 },
@@ -3576,9 +3987,10 @@ fn draw_help(f: &mut Frame, app: &App) {
     let (key_vu, key_vd, key_src, key_qual) = (k(&keys.volume_up), k(&keys.volume_down), k(&keys.cycle_source), k(&keys.cycle_quality));
     let (key_lyr, key_set, key_help, key_add) = (k(&keys.toggle_lyrics), k(&keys.settings), k(&keys.toggle_help), k(&keys.queue_add));
     let (key_tab, key_up, key_down, key_enter) = (k(&keys.tab), k(&keys.up), k(&keys.down), k(&keys.enter));
-    let (key_v0, key_v1, key_v2, key_v3, key_v4, key_v5) = (
+    let (key_v0, key_v1, key_v2, key_v3, key_v4, key_v5, key_discover) = (
         k(&keys.view_home), k(&keys.view_search), k(&keys.view_playlists),
         k(&keys.view_queue), k(&keys.view_artists), k(&keys.view_albums),
+        k(&keys.view_discover),
     );
     let (key_radio, key_artist, key_album, key_like) = (
         k(&keys.song_radio), k(&keys.open_artist), k(&keys.open_album), k(&keys.toggle_like),
@@ -3602,8 +4014,8 @@ fn draw_help(f: &mut Frame, app: &App) {
         Line::from(format!("{:<14} play selected track / open selected playlist", key_enter)),
         Line::from(format!("{:<14} append selected track to queue", key_add)),
         Line::from(format!(
-            "{}/{}/{}/{}/{}/{}  home / search / playlists / queue / artists / albums",
-            key_v0, key_v1, key_v2, key_v3, key_v4, key_v5
+            "{}/{}/{}/{}/{}/{}/{}  home / for you / search / playlists / queue / artists / albums",
+            key_v0, key_discover, key_v1, key_v2, key_v3, key_v4, key_v5
         )),
         Line::from(format!("{:<14} song radio for selected track", key_radio)),
         Line::from(format!("{:<14} artist / album of selected track", format!("{key_artist} / {key_album}"))),
@@ -3624,7 +4036,8 @@ fn draw_help(f: &mut Frame, app: &App) {
         Line::from(format!("{:<14} quit", key_quit)),
         Line::from(""),
         Line::from(Span::styled(" Mouse ", Style::default().fg(colors.accent))),
-        Line::from("click row       play track / open playlist"),
+        Line::from("click row       play track / open playlist / mix"),
+        Line::from("+ New playlist  create a Spotify playlist"),
         Line::from("scroll wheel    move selection"),
         Line::from("click search    type a query"),
         Line::from("click transport prev / play / next"),

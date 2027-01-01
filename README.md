@@ -69,11 +69,14 @@ sidebar, and a full-width bottom player bar.
 ┌────────────┬──────────────────────────────────────────┬────────────────┐
 │ rustify *  │ > What do you want to play?       (/)     │ ┌ Now Playing ┐ │
 │ h   Home   ├──────────────────────────────────────────┤ │  block text  │ │
-│ /   Search │ All  Music  Playlists  Queue             │ │  cover art   │ │
-│ 2   Playli │ Good evening — Quick access              │ │ Track Name   │ │
-│ 3   Queue  │ ┌──────────┐ ┌──────────┐ ┌──────────┐   │ │ Artist       │ │
-├────────────┤ │<3 Liked  │ │* Radio   │ │* Mix     │   │ └──────────────┘ │
-│ Library    │ └──────────┘ └──────────┘ └──────────┘   │ ┌ Lyrics prev ┐ │
+│ 6   For You│ All For You Search Playlists Queue       │ │  cover art   │ │
+│ /   Search │ Good evening — Quick access              │ │ Track Name   │ │
+│ 2   Playli │ ┌──────────┐ ┌──────────┐ ┌──────────┐   │ │ Artist       │ │
+│ 3   Queue  │ │<3 Liked  │ │* Radio   │ │* Mix     │   │ └──────────────┘ │
+│ 4   Artists│ └──────────┘ └──────────┘ └──────────┘   │ ┌ Lyrics prev ┐ │
+│ 5   Albums │ + New playlist                           │ │ Active line  │ │
+├────────────┤                                          │ │ Next line    │ │
+│ Library    │                                          │ └──────────────┘ │
 │ > <3 Liked │ ┌──────────┐ ┌──────────┐ ┌──────────┐   │ │ Active line  │ │
 │   * Radio  │ │* Playlist│ │* Mix     │ │* Hits    │   │ │ Next line    │ │
 │   * Mix    │ └──────────┘ └──────────┘ └──────────┘   │ └──────────────┘ │
@@ -93,10 +96,20 @@ Unicode media symbols are used when the font contains them, with per-icon ASCII
 fallbacks so no tofu boxes appear.
 
 The Home view shows a quick-access grid of your playlists plus a tips card;
-click a card to open it. **Liked Songs** is always
-listed first, followed by playlists from your Spotify rootlist. The right
-sidebar shows block-letter "cover art", track info, and a live synced lyrics
-preview (click it or press `l` to expand to full-screen lyrics).
+click a card to open it, or click **+ New playlist** in the left rail to create
+a Spotify playlist. **Liked Songs** is always listed first, followed by playlists
+from your Spotify rootlist. The right sidebar shows block-letter "cover art",
+track info, and a live synced lyrics preview (click it or press `l` to expand to
+full-screen lyrics).
+
+### For You / Made For You (`6`)
+
+Spotify's personalized discovery feed via pathfinder's `home` query: **Made For
+You / Daily Mixes**, **Your top mixes**, **Release Radar**, **New Music Friday**,
+recommended stations, and more. Use `←`/`→` (or `[` / `]`) or click a section tab
+to switch sections, then `Enter` or click a card to open the mix, album, playlist,
+or artist. Hide the entire view and its nav/chip entries with
+**Settings → UI → Spotify recommendations**.
 
 ### Exploring Spotify & managing your library
 
@@ -116,7 +129,7 @@ preview (click it or press `l` to expand to full-screen lyrics).
 | `/` | Focus Spotify search input (`Enter` searches, `Esc` cancels) |
 | `Enter` | Play selected track, or open selected playlist / Liked Songs |
 | `a` | Append selected track to the queue |
-| `h` / `1` / `2` / `3` / `4` / `5` | Home / Search results / Playlists / Queue / Artists / Albums |
+| `h` / `6` / `1` / `2` / `3` / `4` / `5` | Home / For You (Daily Mixes & top mixes) / Search results / Playlists / Queue / Artists / Albums |
 | `Enter` (in Artist view) | `Tab` switches Top Tracks ↔ Albums; `Enter` opens an album |
 | `Tab` | Switch pane focus between list and queue |
 | `j`/`k` or `↑`/`↓` | Move selection |
@@ -145,7 +158,9 @@ Every key above (except the built-in `j`/`k` aliases) can be rebound in the
 
 | Action | Effect |
 | --- | --- |
-| Click a row or Home card | Play the track / open the playlist (like Spotify) |
+| Click a row, Home card, or For You card | Play the track / open the playlist or mix (like Spotify) |
+| Click `+ New playlist` | Create a new Spotify playlist |
+| Click a For You section tab | Switch between Made For You, Your top mixes, etc. |
 | Scroll wheel | Move selection in the hovered pane |
 | Click the search box | Focus search input and type |
 | Click the transport buttons | Restart / pause-resume / next track |
@@ -276,7 +291,7 @@ is applied live and saved to `config.json` automatically.
 | Theme | 8 presets (`default`, `dracula`, `nord`, `gruvbox`, `tokyo-night`, `solarized`, `rose-pine`, `monochrome`) plus per-slot `#rrggbb` overrides (`accent`, `highlight`, `info`, `fg`, `muted`, `dim`, `error`, `bar_bg`) and reset |
 | Lyrics | Enable/disable, font, line style, case, whole-line mode, source label, context lines, sync offset, provider order |
 | Audio | Default source, audio quality, volume, auto-advance, dzmedia URL, yt-dlp format, YTM search prefix, stream headroom (MB) |
-| UI | Main area width percentage (`40`–`85`), mouse support, status bar, help hint |
+| UI | Main area width percentage (`40`–`85`), mouse support, status bar, help hint, Spotify recommendations on/off |
 | Cache | Song cache limit (`512 MB` default; accepts `MB`/`GB`, `0` = off), metadata TTL hours, clear song/metadata caches |
 | Integrations | Discord Rich Presence on/off and Discord application client ID |
 | Keys | Rebind any action; press a key while the row is selected, `Esc` to cancel |

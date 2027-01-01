@@ -335,6 +335,8 @@ pub struct UiSettings {
     pub mouse: bool,
     pub show_status_bar: bool,
     pub show_help_hint: bool,
+    /// Show Spotify's "For You" / Daily Mixes / recommendations view.
+    pub show_recommendations: bool,
 }
 
 impl Default for UiSettings {
@@ -344,6 +346,7 @@ impl Default for UiSettings {
             mouse: true,
             show_status_bar: true,
             show_help_hint: true,
+            show_recommendations: true,
         }
     }
 }
@@ -374,6 +377,7 @@ pub struct KeyBindings {
     pub view_search: String,
     pub view_playlists: String,
     pub view_queue: String,
+    pub view_discover: String,
     pub view_artists: String,
     pub view_albums: String,
     pub song_radio: String,
@@ -416,6 +420,7 @@ impl Default for KeyBindings {
             view_search: "1".into(),
             view_playlists: "2".into(),
             view_queue: "3".into(),
+            view_discover: "6".into(),
             view_artists: "4".into(),
             view_albums: "5".into(),
             song_radio: "R".into(),
@@ -459,6 +464,7 @@ pub enum Action {
     ViewSearch,
     ViewPlaylists,
     ViewQueue,
+    ViewDiscover,
     ViewArtists,
     ViewAlbums,
     SongRadio,
@@ -500,6 +506,7 @@ impl Action {
         Action::ViewSearch,
         Action::ViewPlaylists,
         Action::ViewQueue,
+        Action::ViewDiscover,
         Action::ViewArtists,
         Action::ViewAlbums,
         Action::SongRadio,
@@ -541,6 +548,7 @@ impl Action {
             Self::ViewSearch => "search results",
             Self::ViewPlaylists => "playlists",
             Self::ViewQueue => "queue",
+            Self::ViewDiscover => "For You / Made For You / top mixes",
             Self::ViewArtists => "followed artists",
             Self::ViewAlbums => "saved albums",
             Self::SongRadio => "song radio for selected track",
@@ -586,6 +594,7 @@ impl KeyBindings {
             Action::ViewSearch => &self.view_search,
             Action::ViewPlaylists => &self.view_playlists,
             Action::ViewQueue => &self.view_queue,
+            Action::ViewDiscover => &self.view_discover,
             Action::ViewArtists => &self.view_artists,
             Action::ViewAlbums => &self.view_albums,
             Action::SongRadio => &self.song_radio,
@@ -628,6 +637,7 @@ impl KeyBindings {
             Action::ViewSearch => self.view_search = value,
             Action::ViewPlaylists => self.view_playlists = value,
             Action::ViewQueue => self.view_queue = value,
+            Action::ViewDiscover => self.view_discover = value,
             Action::ViewArtists => self.view_artists = value,
             Action::ViewAlbums => self.view_albums = value,
             Action::SongRadio => self.song_radio = value,

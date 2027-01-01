@@ -179,6 +179,25 @@ pub struct ArtistView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveryItem {
+    pub name: String,
+    pub uri: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoverySection {
+    pub title: String,
+    pub items: Vec<DiscoveryItem>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Discovery {
+    pub greeting: String,
+    pub sections: Vec<DiscoverySection>,
+    pub items: Vec<DiscoveryItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlbumView {
     pub name: String,
     pub artist: String,
@@ -676,6 +695,75 @@ impl Spotify {
         })
     }
 
+    /// Spotify's "For You" home sections (Made For You / Daily Mixes,
+    /// Your top mixes, Release Radar, stations, recommendations).
+    pub async fn home_feed(&self) -> Result<Discovery, SpotifyError> {
+        let v = self
+            .graph_call(
+                "home",
+                "3357ffed7961629ba92b4e0a41514e4d5004a14355c964c23ce442205c9e44a1",
+                serde_json::json!({ "timeZone": "UTC", "sp_t": "", "facet": "music-chip" }),
+            )
+            .await?;
+        let greeting = v
+            .pointer("/data/home/greeting/transformedLabel")
+            .and_then(|s| s.as_str())
+            .unwrap_or("Good evening")
+            .to_string();
+        let mut sections = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if let Some(raw) = v.pointer("/data/home/sectionContainer/sections/items").and_then(|x| x.as_array()) {
+            for s in raw {
+                let title = s
+                    .pointer("/data/title/transformedLabel")
+                    .or_else(|| s.pointer("/data/subtitle/transformedLabel"))
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("Made for you")
+                    .to_string();
+                let items: Vec<DiscoveryItem> = s
+                    .pointer("/sectionItems/items")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|it| {
+                                let uri = it.get("uri")?.as_str()?.to_string();
+                                if !(uri.starts_with("spotify:playlist:")
+                                    || uri.starts_with("spotify:album:")
+                                    || uri.starts_with("spotify:artist:"))
+                                {
+                                    return None;
+                                }
+                                let d = it.pointer("/content/data");
+                                let name = d
+                                    .and_then(|d| d.get("name"))
+                                    .or_else(|| d.and_then(|d| d.pointer("/profile/name")))
+                                    .and_then(|n| n.as_str())
+                                    .unwrap_or("Untitled")
+                                    .to_string();
+                                if !seen.insert(uri.clone()) {
+                                    return None;
+                                }
+                                Some(DiscoveryItem { name, uri })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !items.is_empty() {
+                    sections.push(DiscoverySection { title, items });
+                }
+            }
+        }
+        let items = sections
+            .iter()
+            .flat_map(|s| s.items.iter().cloned())
+            .collect();
+        Ok(Discovery {
+            greeting,
+            sections,
+            items,
+        })
+    }
+
     /// Call Spotify's pathfinder GraphQL mutation endpoint (used by the web
     /// player) with the session's client-token; avoids `api.spotify.com` 429s.
     async fn graph_call(
@@ -829,10 +917,6 @@ impl Spotify {
             };
         }
         Err(SpotifyError::Api(429, "rate limit persisted after retries".into()))
-    }
-
-    fn track_id(uri: &str) -> &str {
-        uri.rsplit(':').next().unwrap_or(uri)
     }
 
     fn playlist_id(uri: &str) -> Result<&str, SpotifyError> {
@@ -1032,7 +1116,9 @@ impl Spotify {
         }
         use protobuf::Message;
         let mut last_status = None;
-        for attempt in 0..5 {
+        // A just-created playlist can take several seconds to become visible
+        // to spclient's playlist/v2 read replica.
+        for attempt in 0..12 {
             let res = self
                 .api_client
                 .get(format!("https://spclient.wg.spotify.com/playlist/v2/playlist/{bare}"))
@@ -1061,14 +1147,14 @@ impl Spotify {
                             .collect()
                     })
                     .unwrap_or_default();
-                if !map.is_empty() || attempt == 4 {
+                if !map.is_empty() || attempt == 11 {
                     return Ok(map);
                 }
             } else {
                 last_status = Some(res.status().as_u16());
             }
-            if attempt < 4 {
-                tokio::time::sleep(Duration::from_millis(400 * (attempt + 1) as u64)).await;
+            if attempt < 11 {
+                tokio::time::sleep(Duration::from_millis(500 + 100 * attempt.min(5) as u64)).await;
             }
         }
         Err(SpotifyError::Api(last_status.unwrap_or(500), "playlist get".into()))
@@ -1214,6 +1300,20 @@ mod tests {
             let _ = sp.delete_playlist(&pl).await;
             result.expect("playlist edit mutations");
             eprintln!("spclient mutations ok: {name} {pl}");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires Spotify login"]
+    fn probe_home_feed() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let sp = Spotify::connect(&Config::default()).await.unwrap();
+            let d = sp.home_feed().await.unwrap();
+            eprintln!("greeting: {}, sections: {}, items: {}", d.greeting, d.sections.len(), d.items.len());
+            for s in d.sections.iter().take(8) {
+                eprintln!("  {}: {} items (first: {})", s.title, s.items.len(), s.items[0].name);
+            }
         });
     }
 
