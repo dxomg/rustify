@@ -199,24 +199,18 @@ impl Source for PcmSource {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        // Hand the seek to the background worker without blocking the audio
+        // callback: clear buffered PCM immediately so no pre-seek audio plays,
+        // and let `rodio`'s TrackPosition update right away (keeping Discord /
+        // MPRIS timestamps in sync even when a Range seek takes a second).
         let (lock, cv) = &*self.state;
         let mut s = lock.lock().unwrap();
+        s.samples.clear();
         s.seek = Some(pos);
         s.seek_done = false;
         s.seek_error = None;
-        s.samples.clear();
+        s.eof = false;
         cv.notify_one();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !s.seek_done && !s.stopped && Instant::now() < deadline {
-            let (guard, _) = cv.wait_timeout(s, Duration::from_millis(50)).unwrap();
-            s = guard;
-        }
-        if let Some(err) = s.seek_error.take() {
-            return Err(SeekError::Other(err));
-        }
-        if !s.seek_done {
-            return Err(SeekError::Other(Arc::new(io::Error::other("seek timed out"))));
-        }
         Ok(())
     }
 }

@@ -365,10 +365,28 @@ impl Source for SpliceSource {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        use rodio::source::SeekError;
+        if let Some(pending) = self.pending.take() {
+            // Seeking during the cached-prefix phase: jump straight to the
+            // requested position on the live stream instead of continuing from
+            // the cached prefix boundary.
+            let resolved = pending
+                .rx
+                .blocking_recv()
+                .map_err(|_| SeekError::Other(Arc::new(io::Error::other("live stream unavailable"))))?;
+            let (mut decoder, _ticket) = open_decoder(&resolved, None, 0)
+                .map_err(|e| SeekError::Other(Arc::new(io::Error::other(e.to_string()))))?;
+            decoder.try_seek(pos)?;
+            if let Some(t) = self.ticket_slot.lock().unwrap().take() {
+                t.keep_partial(cache::audio());
+            }
+            self.first = Some(decoder);
+            return Ok(());
+        }
         if let Some(first) = self.first.as_mut() {
             first.try_seek(pos)
         } else {
-            Err(rodio::source::SeekError::NotSupported {
+            Err(SeekError::NotSupported {
                 underlying_source: "SpliceSource",
             })
         }
@@ -636,6 +654,44 @@ fn play_inner(
 mod tests {
     use super::*;
     use crate::config::Source;
+
+    #[test]
+    #[ignore = "requires network access to public YouTube proxies"]
+    fn seek_updates_position_on_real_stream() {
+        use crate::config::{AudioQuality, Config};
+        use std::time::Duration;
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cfg = Config {
+            source: Source::Ytm,
+            audio_quality: AudioQuality::Best,
+            ..Default::default()
+        };
+        let track = crate::spotify::TrackInfo {
+            uri: "spotify:track:seek-test".into(),
+            name: "Around the World".into(),
+            artists: vec!["Daft Punk".into()],
+            artist_uris: Vec::new(),
+            album: "Homework".into(),
+            album_uri: None,
+            cover_url: None,
+            isrc: None,
+            duration_ms: 430_000,
+        };
+        let src = rt
+            .block_on(crate::sources::resolve(&reqwest::Client::new(), &track, Source::Ytm, &cfg))
+            .expect("resolve");
+        let player = AudioPlayer::new(0.8);
+        player.play(src, None, None, None);
+        std::thread::sleep(Duration::from_secs(3));
+        let before = player.position();
+        player.seek(Duration::from_secs(30));
+        std::thread::sleep(Duration::from_secs(2));
+        let after = player.position();
+        eprintln!("seek position: {before:?} -> {after:?}, error={:?}", player.last_error());
+        player.stop();
+        assert!(after >= Duration::from_secs(25), "position should follow seek");
+    }
 
     #[test]
     #[ignore = "requires network access to public YouTube proxies"]
