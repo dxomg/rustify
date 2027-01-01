@@ -357,14 +357,21 @@ defaults. Example:
   (default 24 hours). If a refresh fails or you're offline, the stale cache is
   still served. Press `F` to clear the metadata cache and reload the current
   view, or use **Settings → Cache → Clear metadata cache**.
-- **Songs** are cached to `<config>/cache/audio/` while they stream, so the
-  first play downloads and plays at the same time and later plays are instant.
-  Only streams read completely to EOF are committed (with a `.done` marker);
-  stopping early, switching tracks, or seeking discards the temporary file, and
-  any legacy partial cache files are automatically deleted and re-streamed. The
-  cache is capped by `cache.max_songs_mb` (default `512` MB; set `0` to disable)
-  with least-recently-used eviction. Change it in **Settings → Cache → Song
-  cache limit** (e.g. `512MB`, `1.5GB`, `2GB`, or `0`).
+- **Songs** are cached to `<config>/cache/audio/` while they stream. Stopping
+  early or switching tracks keeps the downloaded prefix (`.part` plus a format
+  fingerprint sidecar); only streams read completely to EOF are committed as
+  finished songs (`.audio` + `.done`).
+- **Instant start from cache**: when you play a song with a cached prefix,
+  rustify starts decoding from the local `.part` file immediately while a fresh
+  stream URL resolves in the background. Once resolved, it verifies the format
+  fingerprint matches and **seamlessly splices** decoded PCM from the live stream
+  at the exact cached byte offset (appending to `.part` so the full song becomes
+  cached) — no waiting on the proxy and no audible restart. If the resolved
+  format differs, the stale prefix is discarded and the song streams fresh.
+- The cache is capped by `cache.max_songs_mb` (default `512` MB; set `0` to
+  disable) with least-recently-used eviction of both finished and partial files.
+  Change it in **Settings → Cache → Song cache limit** (e.g. `512MB`, `1.5GB`,
+  `2GB`, or `0`).
 
 ## Notes
 

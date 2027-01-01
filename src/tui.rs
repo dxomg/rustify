@@ -59,7 +59,7 @@ enum Msg {
     Op(String),
     OpError(String),
     Media(MediaCommand),
-    Audio(AudioSource, TrackInfo, Option<String>, u64),
+    Audio(AudioSource, TrackInfo, Option<String>, u64, Option<crate::player::PendingStream>),
     Lyrics(Option<Lyrics>, u64),
     ResolveError(String, u64),
     Error(String),
@@ -1232,19 +1232,54 @@ impl App {
                 label: "cached song".to_string(),
                 deezer_id: None,
                 cached_path: Some(path),
+                fingerprint: None,
             };
-            let _ = tx.send(Msg::Audio(cached, track, None, req_id));
+            let _ = tx.send(Msg::Audio(cached, track, None, req_id, None));
             return;
         }
         let http = self.http.clone();
         let cfg = self.cfg.clone();
+        let (stream_tx, stream_rx) = tokio::sync::oneshot::channel::<AudioSource>();
+        let started_from_partial = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // Start immediately from a previously cached prefix and splice into the
+        // freshly resolved stream when it arrives (no waiting on the proxy).
+        if let Some((path, cached_len, fingerprint)) = cache::audio().partial(&cache_key) {
+            started_from_partial.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.audio_label = "cached prefix → streaming".to_string();
+            let partial = AudioSource {
+                url: String::new(),
+                headers: Vec::new(),
+                via: self.cfg.source,
+                label: "cached prefix".to_string(),
+                deezer_id: None,
+                cached_path: Some(path),
+                fingerprint: Some(fingerprint.clone()),
+            };
+            let pending = crate::player::PendingStream {
+                rx: stream_rx,
+                cached_len,
+                expected_fingerprint: fingerprint,
+            };
+            let _ = tx.send(Msg::Audio(partial, track.clone(), None, req_id, Some(pending)));
+        }
+        let flag = started_from_partial.clone();
         tokio::spawn(async move {
             match sources::resolve(&http, &track, cfg.source, &cfg).await {
                 Ok(audio) => {
-                    let _ = tx.send(Msg::Audio(audio, track, Some(cache_key), req_id));
+                    let instant = flag.load(std::sync::atomic::Ordering::SeqCst);
+                    let _ = stream_tx.send(audio.clone());
+                    if !instant {
+                        let _ = tx.send(Msg::Audio(audio, track, Some(cache_key), req_id, None));
+                    }
                 }
                 Err(err) => {
-                    let _ = tx.send(Msg::ResolveError(err.to_string(), req_id));
+                    drop(stream_tx);
+                    if !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = tx.send(Msg::ResolveError(err.to_string(), req_id));
+                    } else {
+                        log::warn!("live handoff after cached prefix failed: {err}");
+                    }
                 }
             }
         });
@@ -1948,7 +1983,7 @@ impl App {
                 | Msg::Op(_)
                 | Msg::OpError(_)
                 | Msg::Media(_)
-                | Msg::Audio(_, _, _, _)
+                | Msg::Audio(_, _, _, _, _)
                 | Msg::Lyrics(_, _)
                 | Msg::ResolveError(_, _)
         ) {
@@ -2109,7 +2144,7 @@ impl App {
                     let _ = sp.playlists().await.map(|p| tx2.send(Msg::PlaylistsRefreshed(p)));
                 });
             }
-            Msg::Audio(audio, track, cache_key, req_id) => {
+            Msg::Audio(audio, track, cache_key, req_id, pending) => {
                 if req_id != self.play_request_id {
                     return;
                 }
@@ -2120,7 +2155,7 @@ impl App {
                     .as_secs());
                 self.audio_label = audio.label.clone();
                 self.status = format!("Playing {} — {} ({:?})", track.name, audio.label, audio.via);
-                self.player.play(audio, cache_key);
+                self.player.play(audio, cache_key, pending);
             }
             Msg::Lyrics(lyrics, req_id) => {
                 if req_id != self.play_request_id {

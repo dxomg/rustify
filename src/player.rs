@@ -152,8 +152,14 @@ impl AudioPlayer {
     }
 
     /// Start downloading and playing `source` on a background thread.
-    /// Returns immediately; poll `is_done()` / `position()` from the UI loop.
-    pub fn play(&self, source: AudioSource, cache_key: Option<String>) {
+    /// `pending` lets playback start instantly from cached bytes and seamlessly
+    /// splice into the freshly resolved stream once it arrives.
+    pub fn play(
+        &self,
+        source: AudioSource,
+        cache_key: Option<String>,
+        pending: Option<PendingStream>,
+    ) {
         let gen = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.inner.done.store(false, Ordering::SeqCst);
         self.inner.paused.store(false, Ordering::SeqCst);
@@ -162,7 +168,7 @@ impl AudioPlayer {
         }
         let inner = self.inner.clone();
         std::thread::spawn(move || {
-            if let Err(err) = play_inner(&inner, &source, cache_key, gen) {
+            if let Err(err) = play_inner(&inner, &source, cache_key, gen, pending) {
                 if inner.generation.load(Ordering::SeqCst) == gen {
                     if let Ok(mut e) = inner.error.lock() {
                         *e = Some(err.to_string());
@@ -172,6 +178,13 @@ impl AudioPlayer {
             }
         });
     }
+}
+
+/// Freshly resolved audio stream that replaces a cached prefix once it arrives.
+pub struct PendingStream {
+    pub rx: tokio::sync::oneshot::Receiver<AudioSource>,
+    pub cached_len: u64,
+    pub expected_fingerprint: String,
 }
 
 /// Input stream used by decoders: local cached file, HTTP stream, or an HTTP
@@ -239,13 +252,121 @@ impl Source for Prefixed {
     }
 }
 
+/// Decode a cached prefix first, then seamlessly continue with decoded PCM
+/// from the freshly resolved live stream starting at the exact cached byte
+/// offset. Both halves have the same format fingerprint, so sample boundaries
+/// line up and playback never restarts or waits on the network at the switch.
+struct SpliceSource {
+    first: Option<Box<dyn Source<Item = f32> + Send>>,
+    pending: Option<PendingStream>,
+    cache_key: Option<String>,
+    ticket_slot: Arc<Mutex<Option<CacheTicket>>>,
+    channels: std::num::NonZeroU16,
+    sample_rate: std::num::NonZeroU32,
+    total_duration: Option<Duration>,
+}
+
+impl SpliceSource {
+    fn new(
+        first: Box<dyn Source<Item = f32> + Send>,
+        pending: PendingStream,
+        cache_key: Option<String>,
+        ticket_slot: Arc<Mutex<Option<CacheTicket>>>,
+    ) -> Self {
+        let channels = first.channels();
+        let sample_rate = first.sample_rate();
+        let total_duration = first.total_duration();
+        Self {
+            first: Some(first),
+            pending: Some(pending),
+            cache_key,
+            ticket_slot,
+            channels,
+            sample_rate,
+            total_duration,
+        }
+    }
+
+    fn switch_to_live(&mut self) -> Option<Box<dyn Source<Item = f32> + Send>> {
+        let pending = self.pending.take()?;
+        let resolved = pending.rx.blocking_recv().ok()?;
+        let key = self.cache_key.clone();
+        let same_fmt = resolved.fingerprint.as_deref() == Some(pending.expected_fingerprint.as_str());
+        if !same_fmt {
+            log::info!("resolved audio format changed; restarting cache handoff");
+            if let Some(k) = &key {
+                cache::audio().remove_partial(k);
+            }
+        }
+        let offset = if same_fmt { pending.cached_len } else { 0 };
+        // If the partial file disappeared (e.g. evicted), fall back to a fresh stream.
+        let opened = open_decoder(&resolved, key.clone(), offset)
+            .or_else(|_| open_decoder(&resolved, key, 0));
+        match opened {
+            Ok((decoder, ticket)) => {
+                *self.ticket_slot.lock().unwrap() = ticket;
+                Some(decoder)
+            }
+            Err(e) => {
+                log::warn!("failed to start live handoff: {e}");
+                None
+            }
+        }
+    }
+}
+
+impl Iterator for SpliceSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(first) = self.first.as_mut() {
+                if let Some(sample) = first.next() {
+                    return Some(sample);
+                }
+            }
+            self.first = None;
+            self.first = Some(self.switch_to_live()?);
+        }
+    }
+}
+
+impl Source for SpliceSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> std::num::NonZeroU16 {
+        self.channels
+    }
+
+    fn sample_rate(&self) -> std::num::NonZeroU32 {
+        self.sample_rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.total_duration
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        if let Some(first) = self.first.as_mut() {
+            first.try_seek(pos)
+        } else {
+            Err(rodio::source::SeekError::NotSupported {
+                underlying_source: "SpliceSource",
+            })
+        }
+    }
+}
+
 /// Create a decoder for `source` (WebM/Opus or anything Symphonia supports),
-/// optionally mirroring the stream into the song cache.
+/// optionally mirroring the stream into the song cache from byte `offset`.
 pub(crate) fn open_decoder(
     source: &AudioSource,
     cache_key: Option<String>,
+    offset: u64,
 ) -> Result<(Box<dyn Source<Item = f32> + Send>, Option<CacheTicket>), PlayerError> {
-    let (input, total, ticket) = reopen_input(source, cache_key)?;
+    let (input, total, ticket) = reopen_input(source, cache_key, offset)?;
 
     let is_webm = source.label.contains("(webm)");
     if is_webm {
@@ -272,23 +393,32 @@ pub(crate) fn open_decoder(
         Err(err) => return Err(err.into()),
     }
     // Retry as WebM/Opus with a fresh input.
-    let (input, total, ticket) = reopen_input(source, None)?;
+    let (input, total, ticket) = reopen_input(source, None, 0)?;
     Ok((Box::new(WebmOpusSource::open(input, total)?), ticket))
 }
 
 fn reopen_input(
     source: &AudioSource,
     cache_key: Option<String>,
+    offset: u64,
 ) -> Result<(AudioInput, Option<u64>, Option<CacheTicket>), PlayerError> {
     if let Some(path) = &source.cached_path {
-        let file = fs::File::open(path)?;
+        let mut file = fs::File::open(path)?;
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset))?;
+        }
         let len = file.metadata().ok().map(|m| m.len());
         return Ok((AudioInput::File(file), len, None));
     }
-    let stream = HttpStream::open(source, source.deezer_id)?;
+    let mut stream = HttpStream::open(source, source.deezer_id)?;
+    if offset > 0 {
+        stream.seek(SeekFrom::Start(offset))?;
+    }
     let len = stream.total_len();
     if let Some(key) = cache_key {
-        let (reader, ticket) = cache::CachedReader::new(stream, cache::audio(), key)?;
+        let fingerprint = source.fingerprint.clone().unwrap_or_default();
+        let (reader, ticket) =
+            cache::CachedReader::new_tagged(stream, cache::audio(), key, &fingerprint, offset)?;
         Ok((AudioInput::Caching(reader), len, Some(ticket)))
     } else {
         Ok((AudioInput::Http(stream), len, None))
@@ -319,11 +449,29 @@ impl Inner {
     }
 }
 
+fn finish_tickets(
+    ticket: &mut Option<CacheTicket>,
+    splice: &Arc<Mutex<Option<CacheTicket>>>,
+    action: &str,
+) {
+    let tickets = [ticket.take(), splice.lock().unwrap().take()]
+        .into_iter()
+        .flatten();
+    for t in tickets {
+        match action {
+            "commit" => t.commit(cache::audio()),
+            "keep" => t.keep_partial(cache::audio()),
+            _ => t.abort(cache::audio()),
+        }
+    }
+}
+
 fn play_inner(
     inner: &Inner,
     source: &AudioSource,
     cache_key: Option<String>,
     gen: u64,
+    mut pending: Option<PendingStream>,
 ) -> Result<(), PlayerError> {
     let current = || inner.generation.load(Ordering::SeqCst) == gen;
     if !current() {
@@ -341,29 +489,36 @@ fn play_inner(
     let mut resume_at = Duration::ZERO;
     let mut last_err = String::new();
     let mut ticket: Option<CacheTicket> = None;
+    let splice_ticket: Arc<Mutex<Option<CacheTicket>>> = Arc::new(Mutex::new(None));
     for attempt in 0..4 {
         if !current() {
-            if let Some(t) = ticket.take() {
-                t.abort(cache::audio());
-            }
+            finish_tickets(&mut ticket, &splice_ticket, "keep");
             return Ok(());
         }
         inner.stream_error.store(false, Ordering::SeqCst);
-        if let Some(t) = ticket.take() {
-            t.abort(cache::audio());
-        }
-        let (decoder, new_ticket) =
-            open_decoder(source, if resume_at.is_zero() { cache_key.clone() } else { None })?;
+        finish_tickets(&mut ticket, &splice_ticket, "abort");
+        let (decoder, new_ticket) = open_decoder(
+            source,
+            if resume_at.is_zero() { cache_key.clone() } else { None },
+            0,
+        )?;
         ticket = new_ticket;
         if !current() {
-            if let Some(t) = ticket.take() {
-                t.abort(cache::audio());
-            }
+            finish_tickets(&mut ticket, &splice_ticket, "keep");
             return Ok(());
         }
+        let base: Box<dyn Source<Item = f32> + Send> = match pending.take() {
+            Some(p) => Box::new(SpliceSource::new(
+                decoder,
+                p,
+                cache_key.clone(),
+                splice_ticket.clone(),
+            )),
+            None => decoder,
+        };
         // Decode/analyze on a background thread so the OS audio callback only
         // reads ready PCM from memory, eliminating startup and mid-song stutter.
-        let tapped = AudioTap::new(decoder, inner.spectrum.clone());
+        let tapped = AudioTap::new(base, inner.spectrum.clone());
         let playable: Box<dyn Source<Item = f32> + Send> =
             Box::new(PcmSource::spawn(Box::new(tapped)));
         let player = Player::connect_new(sink_guard.as_ref().unwrap().mixer());
@@ -402,20 +557,16 @@ fn play_inner(
                 if current() {
                     inner.paused.store(false, Ordering::SeqCst);
                     inner.done.store(true, Ordering::SeqCst);
-                    if let Some(t) = ticket.take() {
-                        t.commit(cache::audio());
-                    }
-                } else if let Some(t) = ticket.take() {
-                    t.abort(cache::audio());
+                    finish_tickets(&mut ticket, &splice_ticket, "commit");
+                } else {
+                    finish_tickets(&mut ticket, &splice_ticket, "keep");
                 }
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(80));
         };
         if !current() {
-            if let Some(t) = ticket.take() {
-                t.abort(cache::audio());
-            }
+            finish_tickets(&mut ticket, &splice_ticket, "keep");
             return Ok(());
         }
         if let Some(pos) = recovery_pos {
@@ -434,17 +585,13 @@ fn play_inner(
             };
             std::thread::sleep(Duration::from_millis(250 * (attempt + 1) as u64));
         } else {
-            if let Some(t) = ticket.take() {
-                t.abort(cache::audio());
-            }
+            finish_tickets(&mut ticket, &splice_ticket, "abort");
             return Err(PlayerError::Sink(format!(
                 "audio output failed repeatedly ({last_err})"
             )));
         }
     }
-    if let Some(t) = ticket.take() {
-        t.abort(cache::audio());
-    }
+    finish_tickets(&mut ticket, &splice_ticket, "abort");
     Ok(())
 }
 
@@ -452,6 +599,104 @@ fn play_inner(
 mod tests {
     use super::*;
     use crate::config::Source;
+
+    #[test]
+    #[ignore = "requires network access to public YouTube proxies"]
+    fn splices_cached_prefix_into_live_stream() {
+        use crate::config::{AudioQuality, Config};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cfg = Config {
+            source: Source::Ytm,
+            audio_quality: AudioQuality::Best,
+            ..Default::default()
+        };
+        let _ = cache::init(&cfg);
+        let track = crate::spotify::TrackInfo {
+            uri: "spotify:track:splice-test".into(),
+            name: "Around the World".into(),
+            artists: vec!["Daft Punk".into()],
+            artist_uris: Vec::new(),
+            album: "Homework".into(),
+            album_uri: None,
+            cover_url: None,
+            isrc: None,
+            duration_ms: 430_000,
+        };
+        let client = reqwest::Client::new();
+        let src = rt
+            .block_on(crate::sources::resolve(&client, &track, Source::Ytm, &cfg))
+            .expect("resolve YTM");
+        let fp = src.fingerprint.clone().expect("fingerprint");
+        let key = cache::audio().key(&track.uri, "best", "ytm");
+
+        // Simulate stopping after ~96 KB of cached audio.
+        let prefix_len = 96 * 1024u64;
+        let (part_path, cached_len) = rt.block_on(async {
+            tokio::task::spawn_blocking({
+                let src = src.clone();
+                let key = key.clone();
+                let fp = fp.clone();
+                move || {
+                    use std::io::Read;
+                    let stream = HttpStream::open(&src, None).unwrap();
+                    let (mut reader, ticket) = cache::CachedReader::new_tagged(
+                        stream,
+                        cache::audio(),
+                        key,
+                        &fp,
+                        0,
+                    )
+                    .unwrap();
+                    let mut buf = vec![0u8; prefix_len as usize];
+                    reader.read_exact(&mut buf).unwrap();
+                    drop(reader);
+                    ticket.keep_partial(cache::audio());
+                    let (path, len, got_fp) = cache::audio().partial(&cache::audio().key(&track.uri, "best", "ytm")).unwrap();
+                    assert_eq!(got_fp, fp);
+                    (path, len)
+                }
+            })
+            .await
+            .unwrap()
+        });
+        assert!(cached_len >= prefix_len);
+
+        let partial = AudioSource {
+            url: String::new(),
+            headers: Vec::new(),
+            via: Source::Ytm,
+            label: "cached prefix".into(),
+            deezer_id: None,
+            cached_path: Some(part_path),
+            fingerprint: Some(fp.clone()),
+        };
+        let (stream_tx, stream_rx) = tokio::sync::oneshot::channel();
+        let _ = stream_tx.send(src);
+        let ticket_slot = Arc::new(Mutex::new(None));
+        let pending = PendingStream {
+            rx: stream_rx,
+            cached_len,
+            expected_fingerprint: fp,
+        };
+        let (mut base, _) = open_decoder(&partial, Some(key.clone()), 0).expect("prefix decoder");
+        let mut splice = SpliceSource::new(base, pending, Some(key), ticket_slot.clone());
+        use rodio::Source as _;
+        let mut total = 0;
+        let mut peak = 0.0f32;
+        for _ in 0..600_000 {
+            if let Some(s) = splice.next() {
+                total += 1;
+                peak = peak.max(s.abs());
+            } else {
+                break;
+            }
+        }
+        eprintln!("spliced {total} samples, peak={peak}");
+        assert!(total > 400_000, "should continue past cached prefix");
+        assert!(peak > 0.001, "spliced audio should be non-silent");
+        assert!(ticket_slot.lock().unwrap().is_some(), "live half cache ticket should be active");
+    }
 
     #[test]
     #[ignore = "requires network access to Deezer"]
@@ -473,7 +718,7 @@ mod tests {
             via: Source::Preview,
             label: "Deezer 30s preview".into(),
             deezer_id: None,
-            cached_path: None,
+            cached_path: None, fingerprint: None,
         };
         let dir = std::env::temp_dir().join(format!("rustify-audio-cache-{}", cache::now_secs()));
         let ac = cache::AudioCache::for_test(dir.clone(), 16);
@@ -515,7 +760,7 @@ mod tests {
             via: Source::Preview,
             label: "Deezer 30s preview".into(),
             deezer_id: None,
-            cached_path: None,
+            cached_path: None, fingerprint: None,
         };
         let mut stream = HttpStream::open(&source, None).unwrap();
         let mut head = [0u8; 4];
@@ -566,7 +811,7 @@ mod tests {
             via: Source::Ytm,
             label: "YouTube Music audio".into(),
             deezer_id: None,
-            cached_path: None,
+            cached_path: None, fingerprint: None,
         };
         let stream = HttpStream::open(&source, None).unwrap();
         Decoder::builder()
@@ -615,7 +860,7 @@ mod tests {
             via: Source::Ytm,
             label: format!("YouTube Music audio ({})", info["ext"].as_str().unwrap_or("?")),
             deezer_id: None,
-            cached_path: None,
+            cached_path: None, fingerprint: None,
         };
         eprintln!("best format: {} {}", source.label, info["acodec"].as_str().unwrap_or("?"));
         let stream = HttpStream::open(&source, None).unwrap();
@@ -677,7 +922,7 @@ mod tests {
             via: Source::Ytm,
             label: format!("YouTube Music audio ({})", info["ext"].as_str().unwrap_or("?")),
             deezer_id: None,
-            cached_path: None,
+            cached_path: None, fingerprint: None,
         };
         eprintln!(
             "low format: {} {} {}",
@@ -685,7 +930,7 @@ mod tests {
             info["acodec"].as_str().unwrap_or("?"),
             info["abr"].as_f64().unwrap_or(0.0)
         );
-        let (mut playable, _) = open_decoder(&source, None).expect("valid low-quality YTM audio");
+        let (mut playable, _) = open_decoder(&source, None, 0).expect("valid low-quality YTM audio");
         let samples: Vec<f32> = playable.by_ref().take(48000 * 2).collect();
         let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         eprintln!("decoded {} samples, peak={peak}", samples.len());
@@ -736,7 +981,7 @@ mod tests {
             via: Source::Deezer,
             label: "Deezer full track via dzmedia".into(),
             deezer_id: Some(3129775),
-            cached_path: None,
+            cached_path: None, fingerprint: None,
         };
         let stream = HttpStream::open(&source, Some(3129775)).unwrap();
         assert!(stream.total_len().unwrap_or(0) > 100_000); // full track, not a 30s preview

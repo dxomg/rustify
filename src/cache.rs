@@ -10,7 +10,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::config::{Config, ConfigError};
 
@@ -137,6 +137,49 @@ impl AudioCache {
         self.dir.join(format!("{key}.part"))
     }
 
+    fn partial_meta_path(&self, key: &str) -> PathBuf {
+        self.dir.join(format!("{key}.part.json"))
+    }
+
+    /// Start playing immediately from a previously downloaded prefix while the
+    /// fresh stream URL resolves. Returns `(path, byte_len, format_fingerprint)`.
+    pub fn partial(&self, key: &str) -> Option<(PathBuf, u64, String)> {
+        if self.max_bytes() == 0 {
+            return None;
+        }
+        #[derive(Deserialize)]
+        struct Meta {
+            fingerprint: String,
+            len: u64,
+        }
+        let meta: Meta = serde_json::from_str(
+            &fs::read_to_string(self.partial_meta_path(key)).ok()?,
+        )
+        .ok()?;
+        let path = self.temp_path(key);
+        let len = fs::metadata(&path).ok()?.len();
+        if len == 0 || len != meta.len {
+            return None;
+        }
+        Some((path, len, meta.fingerprint))
+    }
+
+    pub fn write_partial_meta(&self, key: &str, fingerprint: &str, len: u64) {
+        #[derive(Serialize)]
+        struct Meta<'a> {
+            fingerprint: &'a str,
+            len: u64,
+        }
+        if let Ok(json) = serde_json::to_vec(&Meta { fingerprint, len }) {
+            let _ = fs::write(self.partial_meta_path(key), json);
+        }
+    }
+
+    pub fn remove_partial(&self, key: &str) {
+        let _ = fs::remove_file(self.temp_path(key));
+        let _ = fs::remove_file(self.partial_meta_path(key));
+    }
+
     /// Only return a cache entry that was completely downloaded (`.done` marker).
     /// Legacy or interrupted `.audio` files without the marker are removed so
     /// they are re-streamed instead of playing as truncated songs.
@@ -156,17 +199,40 @@ impl AudioCache {
         Some(path)
     }
 
+    #[cfg(test)]
     pub fn begin_write(&self, key: &str) -> io::Result<(PathBuf, fs::File)> {
+        self.begin_write_tagged(key, "")
+    }
+
+    /// Start a fresh partial cache file tagged with the resolved format fingerprint.
+    pub fn begin_write_tagged(&self, key: &str, fingerprint: &str) -> io::Result<(PathBuf, fs::File)> {
         if self.max_bytes() == 0 {
             return Err(io::Error::other("song cache disabled"));
         }
         let tmp = self.temp_path(key);
-        Ok((tmp.clone(), fs::File::create(tmp)?))
+        let file = fs::File::create(&tmp)?;
+        self.write_partial_meta(key, fingerprint, 0);
+        Ok((tmp, file))
+    }
+
+    /// Append to a partial cache file starting at `offset` (after a seamless
+    /// handoff from cached bytes to the live stream).
+    pub fn begin_append(&self, key: &str, offset: u64) -> io::Result<(PathBuf, fs::File)> {
+        if self.max_bytes() == 0 {
+            return Err(io::Error::other("song cache disabled"));
+        }
+        let tmp = self.temp_path(key);
+        let file = fs::OpenOptions::new().append(true).open(&tmp)?;
+        if file.metadata()?.len() != offset {
+            return Err(io::Error::other("partial cache size mismatch"));
+        }
+        Ok((tmp, file))
     }
 
     pub fn commit(&self, key: &str, tmp: &Path) -> io::Result<()> {
         if self.max_bytes() == 0 {
             let _ = fs::remove_file(tmp);
+            let _ = fs::remove_file(self.partial_meta_path(key));
             return Ok(());
         }
         let final_path = self.path(key);
@@ -174,12 +240,16 @@ impl AudioCache {
         // Marker is written only after a complete stream; `get()` treats any
         // `.audio` without a marker as partial and re-streams it.
         let _ = fs::write(self.marker_path(key), b"done");
+        let _ = fs::remove_file(self.partial_meta_path(key));
         self.enforce_limit();
         Ok(())
     }
 
     pub fn abort(&self, tmp: &Path) {
         let _ = fs::remove_file(tmp);
+        if let Some(stem) = tmp.file_stem() {
+            let _ = fs::remove_file(self.dir.join(format!("{}.part.json", stem.to_string_lossy())));
+        }
     }
 
     /// Total bytes used by cached songs (excluding in-progress temp files).
@@ -189,7 +259,9 @@ impl AudioCache {
             .map(|entries| {
                 entries
                     .flatten()
-                    .filter(|e| e.path().extension().is_some_and(|x| x == "audio"))
+                    .filter(|e| {
+                        e.path().extension().is_some_and(|x| x == "audio" || x == "part")
+                    })
                     .filter_map(|e| e.metadata().ok())
                     .map(|m| m.len())
                     .sum()
@@ -203,7 +275,7 @@ impl AudioCache {
             .map(|entries| {
                 entries
                     .flatten()
-                    .filter(|e| e.path().extension().is_some_and(|x| x == "audio"))
+                    .filter(|e| e.path().extension().is_some_and(|x| x == "audio" || x == "part"))
                     .count()
             })
             .unwrap_or(0)
@@ -221,7 +293,7 @@ impl AudioCache {
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|e| e.path().extension().is_some_and(|x| x == "audio"))
+            .filter(|e| e.path().extension().is_some_and(|x| x == "audio" || x == "part"))
             .filter_map(|e| {
                 let meta = e.metadata().ok()?;
                 let modified = meta
@@ -241,7 +313,9 @@ impl AudioCache {
             }
             if fs::remove_file(&path).is_ok() {
                 if let Some(stem) = path.file_stem() {
-                    let _ = fs::remove_file(self.dir.join(format!("{}.done", stem.to_string_lossy())));
+                    let stem = stem.to_string_lossy();
+                    let _ = fs::remove_file(self.dir.join(format!("{stem}.done")));
+                    let _ = fs::remove_file(self.dir.join(format!("{stem}.part.json")));
                 }
                 total = total.saturating_sub(len);
             }
@@ -257,10 +331,17 @@ impl AudioCache {
     }
 }
 
-/// Handle for finalizing (or discarding) an in-progress song cache write.
-pub struct CacheTicket {
-    key: String,
+struct WriterState {
+    writer: Option<io::BufWriter<fs::File>>,
+    written: u64,
+    fingerprint: String,
     tmp: PathBuf,
+    key: String,
+}
+
+/// Handle for finalizing, keeping, or discarding an in-progress song cache write.
+pub struct CacheTicket {
+    state: Arc<Mutex<WriterState>>,
     ok: Arc<AtomicBool>,
     complete: Arc<AtomicBool>,
 }
@@ -268,54 +349,85 @@ pub struct CacheTicket {
 impl CacheTicket {
     /// Commit only when the entire stream was read sequentially to EOF.
     pub fn commit(self, cache: &AudioCache) {
-        let Self { key, tmp, ok, complete } = self;
-        if ok.load(Ordering::SeqCst) && complete.load(Ordering::SeqCst) {
-            if let Err(e) = cache.commit(&key, &tmp) {
+        if self.ok.load(Ordering::SeqCst) && self.complete.load(Ordering::SeqCst) {
+            let mut st = self.state.lock().unwrap();
+            if let Some(w) = st.writer.as_mut() {
+                let _ = w.flush();
+            }
+            if let Err(e) = cache.commit(&st.key, &st.tmp) {
                 log::warn!("song cache commit failed: {e}");
-                cache.abort(&tmp);
+                cache.abort(&st.tmp);
             }
         } else {
-            cache.abort(&tmp);
+            self.abort(cache);
         }
     }
 
     pub fn abort(self, cache: &AudioCache) {
-        cache.abort(&self.tmp);
+        let mut st = self.state.lock().unwrap();
+        st.writer.take();
+        cache.abort(&st.tmp);
+    }
+
+    /// Flush and keep the downloaded prefix so the next play starts instantly
+    /// from disk and seamlessly hands off to streaming at `written`.
+    pub fn keep_partial(self, cache: &AudioCache) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(mut w) = st.writer.take() {
+            let _ = w.flush();
+        }
+        cache.write_partial_meta(&st.key, &st.fingerprint, st.written);
     }
 }
 
 /// A `Read + Seek` wrapper that mirrors bytes read from an HTTP stream into a
-/// temporary cache file while playback proceeds. Seeking, write errors, or
-/// stopping before EOF discards the temp file.
+/// temporary cache file while playback proceeds. Seeking or write errors stop
+/// caching for this playback; stopping normally keeps the prefix for instant
+/// start on the next play.
 pub struct CachedReader<R: Read + Seek> {
     inner: R,
-    writer: Option<io::BufWriter<fs::File>>,
-    written: u64,
+    state: Arc<Mutex<WriterState>>,
     pos: u64,
     ok: Arc<AtomicBool>,
     complete: Arc<AtomicBool>,
 }
 
 impl<R: Read + Seek> CachedReader<R> {
+    #[cfg(test)]
     pub fn new(inner: R, cache: &AudioCache, key: String) -> io::Result<(Self, CacheTicket)> {
-        let (tmp, writer) = cache.begin_write(&key)?;
+        Self::new_tagged(inner, cache, key, "", 0)
+    }
+
+    /// Start (or append at `offset`) a partial cache tagged with the resolved
+    /// format fingerprint so mismatched streams never get spliced together.
+    pub fn new_tagged(
+        inner: R,
+        cache: &AudioCache,
+        key: String,
+        fingerprint: &str,
+        offset: u64,
+    ) -> io::Result<(Self, CacheTicket)> {
+        let (tmp, file) = if offset > 0 {
+            cache.begin_append(&key, offset)?
+        } else {
+            cache.begin_write_tagged(&key, fingerprint)?
+        };
         let ok = Arc::new(AtomicBool::new(true));
         let complete = Arc::new(AtomicBool::new(false));
-        let ticket = CacheTicket {
-            key,
+        let state = Arc::new(Mutex::new(WriterState {
+            writer: Some(io::BufWriter::with_capacity(64 * 1024, file)),
+            written: offset,
+            fingerprint: fingerprint.to_string(),
             tmp,
+            key,
+        }));
+        let ticket = CacheTicket {
+            state: state.clone(),
             ok: ok.clone(),
             complete: complete.clone(),
         };
         Ok((
-            Self {
-                inner,
-                writer: Some(io::BufWriter::with_capacity(64 * 1024, writer)),
-                written: 0,
-                pos: 0,
-                ok,
-                complete,
-            },
+            Self { inner, state, pos: offset, ok, complete },
             ticket,
         ))
     }
@@ -325,20 +437,22 @@ impl<R: Read + Seek> Read for CachedReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let start = self.pos;
         let n = self.inner.read(buf)?;
+        let mut st = self.state.lock().unwrap();
         if n == 0 {
-            if let Some(writer) = self.writer.as_mut() {
-                let _ = writer.flush();
+            if let Some(w) = st.writer.as_mut() {
+                let _ = w.flush();
             }
             self.complete.store(true, Ordering::SeqCst);
         }
         if n > 0 {
-            if let Some(writer) = &mut self.writer {
+            let written = st.written;
+            if let Some(w) = st.writer.as_mut() {
                 // The writer follows sequential reads; any deviation aborts caching.
                 // Buffered writes avoid a disk syscall on every decoder read.
-                if self.written == start && writer.write_all(&buf[..n]).is_ok() {
-                    self.written += n as u64;
+                if written == start && w.write_all(&buf[..n]).is_ok() {
+                    st.written += n as u64;
                 } else {
-                    self.writer.take();
+                    st.writer.take();
                     self.ok.store(false, Ordering::SeqCst);
                 }
             }
@@ -352,7 +466,8 @@ impl<R: Read + Seek> Seek for CachedReader<R> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let new_pos = self.inner.seek(pos)?;
         if new_pos != self.pos {
-            self.writer.take();
+            let mut st = self.state.lock().unwrap();
+            st.writer.take();
             self.ok.store(false, Ordering::SeqCst);
         }
         self.pos = new_pos;
@@ -493,6 +608,50 @@ mod tests {
         fs::write(dir.join("old.audio"), b"truncated").unwrap();
         assert!(cache.get("old").is_none());
         assert!(!dir.join("old.audio").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn partial_cache_can_keep_and_append_then_commit() {
+        let dir = std::env::temp_dir().join(format!("rustify-cache-splice-{}", now_secs()));
+        let cache = AudioCache::new(dir.clone(), 10);
+        let data = b"full song bytes streamed in two parts".to_vec();
+        let (mut reader, ticket) = CachedReader::new_tagged(
+            std::io::Cursor::new(data.clone()),
+            &cache,
+            "k".into(),
+            "mp3:128",
+            0,
+        )
+        .unwrap();
+        let mut prefix = [0u8; 10];
+        reader.read_exact(&mut prefix).unwrap();
+        drop(reader);
+        ticket.keep_partial(&cache);
+
+        let (path, len, fp) = cache.partial("k").expect("reusable cached prefix");
+        assert_eq!(&prefix[..], &data[..10]);
+        assert_eq!(len, 10);
+        assert_eq!(fp, "mp3:128");
+        assert_eq!(fs::read(&path).unwrap(), prefix);
+
+        // Resume from offset 10 and finish the song.
+        let (mut tail_reader, tail_ticket) = CachedReader::new_tagged(
+            std::io::Cursor::new(data[10..].to_vec()),
+            &cache,
+            "k".into(),
+            "mp3:128",
+            len,
+        )
+        .unwrap();
+        let mut tail = Vec::new();
+        tail_reader.read_to_end(&mut tail).unwrap();
+        drop(tail_reader);
+        tail_ticket.commit(&cache);
+
+        assert_eq!(cache.get("k"), Some(dir.join("k.audio")));
+        assert_eq!(fs::read(dir.join("k.audio")).unwrap(), data);
+        assert!(cache.partial("k").is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 

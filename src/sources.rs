@@ -26,6 +26,8 @@ pub struct AudioSource {
     pub deezer_id: Option<u64>,
     /// Local cached audio file to play instead of fetching `url`.
     pub cached_path: Option<std::path::PathBuf>,
+    /// Format fingerprint used to validate partial-cache handoff to streaming.
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -350,6 +352,7 @@ async fn deezer_full(
         label: format!("Deezer full track (id {})", dz.id),
         deezer_id: None,
         cached_path: None,
+        fingerprint: Some(format!("deezer-full:{}", dz.id)),
     })
 }
 
@@ -388,6 +391,7 @@ async fn deezer_preview(
         label: "Deezer 30s preview (official API)".to_string(),
         deezer_id: None,
         cached_path: None,
+        fingerprint: None,
     })
 }
 

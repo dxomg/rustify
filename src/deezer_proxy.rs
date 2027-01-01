@@ -391,6 +391,7 @@ async fn try_dzmedia(
         label: format!("Deezer full track via {} ({format})", host_label(base)),
         deezer_id: encrypted.then_some(id),
         cached_path: None,
+        fingerprint: Some(format!("deezer:{id}:{format}:{encrypted}")),
     })
 }
 
@@ -438,6 +439,7 @@ async fn try_stream_shape(
         label: format!("Deezer {label} via {}", host_label(base)),
         deezer_id: None, // proxies serve already-decrypted audio
         cached_path: None,
+        fingerprint: Some(format!("deezer-stream:{id}:{shape:?}")),
     })
 }
 
