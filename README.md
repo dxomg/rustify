@@ -127,7 +127,7 @@ or artist. Hide the entire view and its nav/chip entries with
 
 | Key | Action |
 | --- | --- |
-| `/` | Focus Spotify search input (`Enter` searches, `Esc` cancels) |
+| `/` | Focus Spotify search input (`Enter` searches songs, artists, and playlists; `Esc` cancels) |
 | `Enter` | Play selected track, or open selected playlist / Liked Songs |
 | `a` | Append selected track to the queue |
 | `h` / `6` / `1` / `2` / `3` / `4` / `5` | Home / For You (Daily Mixes & top mixes) / Search results / Playlists / Queue / Artists / Albums |

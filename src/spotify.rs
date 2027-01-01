@@ -130,6 +130,144 @@ fn save_auth(auth: &Auth) -> Result<(), SpotifyError> {
     Ok(())
 }
 
+/// Mixed results from a Spotify search: songs, artists, and playlists.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchResults {
+    pub tracks: Vec<TrackInfo>,
+    pub artists: Vec<(String, String)>,   // (name, uri)
+    pub playlists: Vec<(String, String)>, // (name, uri)
+}
+
+impl SearchResults {
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty() && self.artists.is_empty() && self.playlists.is_empty()
+    }
+}
+
+/// Parse a pathfinder `searchV2` GraphQL response into mixed results.
+fn parse_search_results(json: &serde_json::Value) -> SearchResults {
+    let mut out = SearchResults::default();
+    let search = json.pointer("/data/searchV2").unwrap_or(&serde_json::Value::Null);
+    let mut push = |data: &serde_json::Value| {
+        let kind = data.get("__typename").and_then(|v| v.as_str()).unwrap_or("");
+        let uri = data.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+        match kind {
+            "Track" if uri.starts_with("spotify:track:") => {
+                if out.tracks.iter().any(|t| t.uri == uri) {
+                    return;
+                }
+                let artists = data
+                    .pointer("/artists/items")
+                    .and_then(|v| v.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|a| {
+                                Some((
+                                    a.pointer("/profile/name")?.as_str()?.to_string(),
+                                    a.get("uri")?.as_str()?.to_string(),
+                                ))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let (name, artist_uris) = {
+                    let mut names = Vec::with_capacity(artists.len());
+                    let mut uris = Vec::with_capacity(artists.len());
+                    for (n, u) in artists {
+                        names.push(n);
+                        uris.push(u);
+                    }
+                    (names.join(", "), uris)
+                };
+                let album = data
+                    .pointer("/albumOfTrack/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let album_uri = data
+                    .pointer("/albumOfTrack/uri")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let cover_url = data
+                    .pointer("/albumOfTrack/coverArt/sources")
+                    .and_then(|v| v.as_array())
+                    .and_then(|s| s.first())
+                    .and_then(|s| s.get("url"))
+                    .and_then(|u| u.as_str())
+                    .map(str::to_string);
+                let duration_ms = data
+                    .pointer("/duration/totalMilliseconds")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32;
+                out.tracks.push(TrackInfo {
+                    uri: uri.to_string(),
+                    name: data
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    artists: if name.is_empty() { vec![] } else { vec![name] },
+                    artist_uris,
+                    album,
+                    album_uri,
+                    duration_ms,
+                    isrc: None,
+                    cover_url,
+                });
+            }
+            "Artist" if uri.starts_with("spotify:artist:") => {
+                let name = data
+                    .pointer("/profile/name")
+                    .or_else(|| data.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !name.is_empty() && !out.artists.iter().any(|(_, u)| u == uri) {
+                    out.artists.push((name.to_string(), uri.to_string()));
+                }
+            }
+            "Playlist" if uri.starts_with("spotify:playlist:") => {
+                let name = data
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Playlist");
+                if !out.playlists.iter().any(|(_, u)| u == uri) {
+                    out.playlists.push((name.to_string(), uri.to_string()));
+                }
+            }
+            _ => {}
+        }
+    };
+    // `topResultsV2` holds mixed top hits; the per-type pages hold full lists.
+    for hit in search
+        .pointer("/topResultsV2/itemsV2")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        if let Some(data) = hit.pointer("/item/data") {
+            push(data);
+        }
+    }
+    for page in ["tracksV2", "artists", "playlists"] {
+        for item in search
+            .pointer(&format!("/{page}/items"))
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let data = item
+                .pointer("/item/data")
+                .or_else(|| item.get("data"))
+                .or_else(|| item.get("item"));
+            if let Some(data) = data {
+                push(data);
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackInfo {
     pub uri: String,
@@ -374,10 +512,52 @@ impl Spotify {
     }
 
     pub async fn search(&self, query: &str) -> Result<Vec<TrackInfo>, SpotifyError> {
-        let key = format!("search:{}", query.trim().to_ascii_lowercase());
+        Ok(self.search_all(query).await?.tracks)
+    }
+
+    /// Mixed search (songs, artists, playlists) via the web player's pathfinder
+    /// GraphQL `searchSuggestions` operation, with fallback to context-resolve.
+    pub async fn search_all(&self, query: &str) -> Result<SearchResults, SpotifyError> {
+        let key = format!("search_all:{}", query.trim().to_ascii_lowercase());
         let query = query.to_string();
-        self.cached(&key, |sp| async move { sp.search_uncached(&query).await })
+        self.cached(&key, |sp| async move { sp.search_all_uncached(&query).await })
             .await
+    }
+
+    async fn search_all_uncached(&self, query: &str) -> Result<SearchResults, SpotifyError> {
+        // Persisted query hash used by Spotify's web player for search suggestions.
+        let res = self
+            .graph_call(
+                "searchSuggestions",
+                "556f5a15b2fdd3a7113ffd377ad9805e38a3a27b8bb1ca7d6d76bad54aa8ee12",
+                serde_json::json!({
+                    "query": query.trim(),
+                    "limit": 30,
+                    "numberOfTopResults": 30,
+                    "offset": 0,
+                    "includeAuthors": false,
+                    "includeAlbumPreReleases": false,
+                    "includeEpisodeContentRatingsV2": false
+                }),
+            )
+            .await;
+        let mut results = match res {
+            Ok(json) => {
+                let parsed = parse_search_results(&json);
+                if !parsed.is_empty() {
+                    return Ok(parsed);
+                }
+                log::debug!("pathfinder search returned no results; trying context resolve");
+                parsed
+            }
+            Err(e) => {
+                log::warn!("pathfinder search failed ({e}); trying context resolve");
+                SearchResults::default()
+            }
+        };
+        // Fallback: `spotify:search:` context returns songs only.
+        results.tracks = self.search_uncached(query).await.unwrap_or_default();
+        Ok(results)
     }
 
     async fn search_uncached(&self, query: &str) -> Result<Vec<TrackInfo>, SpotifyError> {
@@ -1216,6 +1396,47 @@ impl Spotify {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_mixed_search_results() {
+        let json = serde_json::json!({
+            "data": { "searchV2": { "topResultsV2": { "itemsV2": [
+                { "item": { "data": {
+                    "__typename": "Track",
+                    "uri": "spotify:track:t1",
+                    "name": "Song",
+                    "artists": { "items": [
+                        { "profile": { "name": "Artist A" }, "uri": "spotify:artist:a1" }
+                    ] },
+                    "albumOfTrack": {
+                        "name": "Album",
+                        "uri": "spotify:album:al1",
+                        "coverArt": { "sources": [{ "url": "https://i.scdn.co/image/abc" }] }
+                    },
+                    "duration": { "totalMilliseconds": 180_000 }
+                }}},
+                { "item": { "data": {
+                    "__typename": "Artist",
+                    "uri": "spotify:artist:a1",
+                    "profile": { "name": "Artist A" }
+                }}},
+                { "item": { "data": {
+                    "__typename": "Playlist",
+                    "uri": "spotify:playlist:p1",
+                    "name": "My Playlist"
+                }}}
+            ]}}}
+        });
+        let res = parse_search_results(&json);
+        assert_eq!(res.tracks.len(), 1);
+        assert_eq!(res.tracks[0].name, "Song");
+        assert_eq!(res.tracks[0].artist(), "Artist A");
+        assert_eq!(res.tracks[0].album, "Album");
+        assert_eq!(res.tracks[0].duration_ms, 180_000);
+        assert_eq!(res.tracks[0].cover_url.as_deref(), Some("https://i.scdn.co/image/abc"));
+        assert_eq!(res.artists, vec![("Artist A".into(), "spotify:artist:a1".into())]);
+        assert_eq!(res.playlists, vec![("My Playlist".into(), "spotify:playlist:p1".into())]);
+    }
 
     #[cfg(test)]
     impl Spotify {

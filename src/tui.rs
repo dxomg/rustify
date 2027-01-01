@@ -36,16 +36,26 @@ use crate::{
     rich_presence::{PresenceState, RichPresence},
     settings_ui::{self, SettingsState, TextField},
     sources::{self, AudioSource},
-    spotify::{AlbumView, ArtistView, Discovery, Spotify, SpotifyError, TrackInfo},
+    spotify::{AlbumView, ArtistView, Discovery, SearchResults, Spotify, SpotifyError, TrackInfo},
     theme::ThemeColors,
 };
 
 type TuiResult = Result<(), Box<dyn std::error::Error>>;
 
+/// One row of the unified search list (songs, artists, playlists + headings).
+#[derive(Debug, Clone)]
+enum SearchEntry {
+    Section(String),
+    Track(TrackInfo),
+    Artist(String, String),
+    Playlist(String, String),
+}
+
 enum Msg {
     Key(CEvent),
     Tick,
     Tracks(Vec<TrackInfo>),
+    SearchResults(SearchResults),
     Playlists(Vec<(String, String)>),
     PlaylistsRefreshed(Vec<(String, String)>),
     PlaylistTracks(String, Option<String>, Vec<TrackInfo>),
@@ -309,6 +319,7 @@ struct App {
     input: String,
     editing: bool,
     tracks: Vec<TrackInfo>,
+    search_entries: Vec<SearchEntry>,
     playlists: Vec<(String, String)>,
     artists: Vec<(String, String)>,
     albums: Vec<(String, String)>,
@@ -424,6 +435,7 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         input: String::new(),
         editing: false,
         tracks: Vec::new(),
+        search_entries: Vec::new(),
         playlists: Vec::new(),
         artists: Vec::new(),
         albums: Vec::new(),
@@ -598,9 +610,9 @@ impl App {
         let spotify = self.spotify.clone();
         self.spawn(tx, move || async move {
             spotify
-                .search(&query)
+                .search_all(&query)
                 .await
-                .map(Msg::Tracks)
+                .map(Msg::SearchResults)
                 .map_err(|e| format!("search: {e}"))
         });
     }
@@ -782,7 +794,11 @@ impl App {
             return self.queue.get(self.queue_state.selected().unwrap_or(0)).cloned();
         }
         match self.view {
-            View::Search | View::PlaylistTracks | View::Album | View::Radio => {
+            View::Search => match self.search_entries.get(self.selected()) {
+                Some(SearchEntry::Track(t)) => Some(t.clone()),
+                _ => None,
+            },
+            View::PlaylistTracks | View::Album | View::Radio => {
                 self.tracks.get(self.selected()).cloned()
             }
             View::Artist if !self.artist_tab => self.tracks.get(self.selected()).cloned(),
@@ -1625,6 +1641,7 @@ impl App {
                     View::Home | View::Playlists => self.playlists.len(),
                     View::Artists => self.artists.len(),
                     View::Albums => self.albums.len(),
+                    View::Search => self.search_entries.len(),
                     _ => self.tracks.len(),
                 },
                 &mut self.list_state,
@@ -1649,6 +1666,17 @@ impl App {
             Pane::List => match self.view {
                 View::Discover => self.open_discover_selected(tx),
                 View::Home | View::Playlists => self.open_playlist(tx),
+                View::Search => match self.search_entries.get(self.selected()).cloned() {
+                    Some(SearchEntry::Track(track)) => {
+                        self.queue = self.tracks.clone();
+                        self.queue_index = self.tracks.iter().position(|t| t.uri == track.uri);
+                        self.queue_state.select(self.queue_index);
+                        self.play_current(tx);
+                    }
+                    Some(SearchEntry::Artist(_, uri))
+                    | Some(SearchEntry::Playlist(_, uri)) => self.open_uri(tx, uri),
+                    _ => {}
+                },
                 View::Artists => {
                     if let Some((_, uri)) = self.artists.get(self.selected()).cloned() {
                         self.open_artist(tx, uri);
@@ -1767,6 +1795,29 @@ impl App {
                     uri,
                     is_artist,
                 });
+            }
+            if self.view == View::Search {
+                let idx =
+                    list_index_at(r.main_rows, self.list_state.offset(), row, self.search_entries.len())?;
+                return match self.search_entries.get(idx)? {
+                    SearchEntry::Track(track) => Some(MenuTarget::Track {
+                        track: track.clone(),
+                        idx,
+                        from_queue: false,
+                        in_current_playlist: false,
+                    }),
+                    SearchEntry::Artist(name, uri) => Some(MenuTarget::Collection {
+                        name: name.clone(),
+                        uri: uri.clone(),
+                        is_artist: true,
+                    }),
+                    SearchEntry::Playlist(name, uri) => Some(MenuTarget::Collection {
+                        name: name.clone(),
+                        uri: uri.clone(),
+                        is_artist: false,
+                    }),
+                    SearchEntry::Section(_) => None,
+                };
             }
             let idx = list_index_at(r.main_rows, self.list_state.offset(), row, self.tracks.len())?;
             let track = self.tracks.get(idx)?.clone();
@@ -2142,6 +2193,7 @@ impl App {
             msg,
             Msg::Key(_)
                 | Msg::Tracks(_)
+                | Msg::SearchResults(_)
                 | Msg::Playlists(_)
                 | Msg::PlaylistTracks(_, _, _)
                 | Msg::Artists(_)
@@ -2213,10 +2265,51 @@ impl App {
             Msg::Tracks(tracks) => {
                 self.loading = false;
                 self.view = View::Search;
-                self.tracks = tracks;
+                self.tracks = tracks.clone();
+                self.search_entries = tracks.into_iter().map(SearchEntry::Track).collect();
                 self.list_state.select(Some(0));
                 self.pane = Pane::List;
                 self.status = format!("{} Spotify track(s)", self.tracks.len());
+                self.refresh_liked(tx);
+            }
+            Msg::SearchResults(results) => {
+                self.loading = false;
+                self.view = View::Search;
+                self.pane = Pane::List;
+                let mut entries = Vec::new();
+                if !results.tracks.is_empty() {
+                    entries.push(SearchEntry::Section("Songs".into()));
+                    entries.extend(results.tracks.iter().cloned().map(SearchEntry::Track));
+                }
+                if !results.artists.is_empty() {
+                    entries.push(SearchEntry::Section("Artists".into()));
+                    entries.extend(
+                        results
+                            .artists
+                            .iter()
+                            .cloned()
+                            .map(|(name, uri)| SearchEntry::Artist(name, uri)),
+                    );
+                }
+                if !results.playlists.is_empty() {
+                    entries.push(SearchEntry::Section("Playlists".into()));
+                    entries.extend(
+                        results
+                            .playlists
+                            .iter()
+                            .cloned()
+                            .map(|(name, uri)| SearchEntry::Playlist(name, uri)),
+                    );
+                }
+                self.status = format!(
+                    "Search: {} songs, {} artists, {} playlists",
+                    results.tracks.len(),
+                    results.artists.len(),
+                    results.playlists.len()
+                );
+                self.tracks = results.tracks;
+                self.search_entries = entries;
+                self.list_state.select(Some(0));
                 self.refresh_liked(tx);
             }
             Msg::PlaylistsRefreshed(playlists) => {
@@ -2842,7 +2935,7 @@ impl App {
                     && matches!(self.view, View::Search | View::PlaylistTracks | View::Album | View::Radio | View::Artist)
                     && !(self.view == View::Artist && self.artist_tab)
                 {
-                    if let Some(track) = self.tracks.get(self.selected()).cloned() {
+                    if let Some(track) = self.selected_track() {
                         self.queue.push(track.clone());
                         self.status = format!("Queued: {}", track.name);
                         if self.queue_index.is_none() {
@@ -3284,14 +3377,18 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
                 let title = if app.view == View::Radio || app.view == View::Album {
                     format!(" {} ({} tracks) ", app.detail_title, app.tracks.len())
                 } else if app.view == View::Search {
-                    format!(" Spotify search ({}) ", app.tracks.len())
+                    format!(" Spotify search ({}) ", app.search_entries.len())
                 } else {
                     format!(" {} ({}) ", app.playlist_name, app.tracks.len())
                 };
                 draw_header_line(f, app, content, &title);
                 let rows = list_body(content);
                 app.rects.main_rows = rows;
-                draw_tracks_list(f, app, rows);
+                if app.view == View::Search {
+                    draw_search_results(f, app, rows);
+                } else {
+                    draw_tracks_list(f, app, rows);
+                }
             }
         }
     }
@@ -3656,6 +3753,76 @@ fn draw_tracks_list(f: &mut Frame, app: &mut App, inner: Rect) {
                 Span::styled(format!("  {}", truncate(&t.artist(), col2)), Style::default().fg(colors.muted)),
                 Span::styled(format!("  {}", truncate(&t.album, col3)), Style::default().fg(colors.dim)),
             ]))
+        })
+        .collect();
+    let list = List::new(items)
+        .highlight_style(Style::default().bg(colors.bar_bg).add_modifier(Modifier::BOLD))
+        .highlight_symbol(format!("{} ", ic.selected));
+    f.render_stateful_widget(list, inner, &mut app.list_state);
+}
+
+/// Unified search list: songs, artists, and playlists grouped under headings.
+fn draw_search_results(f: &mut Frame, app: &mut App, inner: Rect) {
+    let colors = app.colors.clone();
+    let ic = *icons::icons();
+    let width = inner.width.saturating_sub(4) as usize;
+    let items: Vec<ListItem> = app
+        .search_entries
+        .iter()
+        .map(|entry| match entry {
+            SearchEntry::Section(title) => ListItem::new(Line::from(Span::styled(
+                format!(" {title} "),
+                Style::default()
+                    .fg(colors.accent)
+                    .add_modifier(Modifier::BOLD),
+            ))),
+            SearchEntry::Track(t) => {
+                let playing = app.now_playing.as_ref().is_some_and(|np| np.uri == t.uri);
+                let liked = app.liked.contains(&t.uri);
+                let marker = if playing {
+                    format!("{} ", ic.playing)
+                } else {
+                    "  ".into()
+                };
+                let badge = if liked {
+                    format!(" {}", ic.liked)
+                } else {
+                    String::new()
+                };
+                let name = truncate(&t.name, width.saturating_sub(30 + badge.chars().count()));
+                ListItem::new(Line::from(vec![
+                    Span::styled("    ", Style::default()),
+                    Span::styled(marker, Style::default().fg(colors.accent)),
+                    Span::styled(
+                        name,
+                        Style::default()
+                            .fg(if playing { colors.accent } else { colors.fg })
+                            .add_modifier(if playing {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
+                    ),
+                    Span::styled(badge, Style::default().fg(colors.highlight)),
+                    Span::styled(format!("  — {}", truncate(&t.artist(), width / 3)), Style::default().fg(colors.muted)),
+                ]))
+            }
+            SearchEntry::Artist(name, _) => {
+                let text = truncate(name, width.saturating_sub(12));
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!(" {}  ", ic.search), Style::default().fg(colors.accent)),
+                    Span::styled(text, Style::default().fg(colors.fg)),
+                    Span::styled("  artist", Style::default().fg(colors.dim)),
+                ]))
+            }
+            SearchEntry::Playlist(name, _) => {
+                let text = truncate(name, width.saturating_sub(12));
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!(" {}  ", ic.playlist), Style::default().fg(colors.highlight)),
+                    Span::styled(text, Style::default().fg(colors.fg)),
+                    Span::styled("  playlist", Style::default().fg(colors.dim)),
+                ]))
+            }
         })
         .collect();
     let list = List::new(items)
