@@ -1,6 +1,7 @@
 mod block_font;
 mod cache;
 mod config;
+mod deezer_proxy;
 mod http_stream;
 mod icons;
 mod lyrics;

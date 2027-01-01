@@ -760,6 +760,8 @@ pub struct Config {
     pub auto_advance: bool,
     /// Optional dzmedia proxy returning full-length Deezer streams.
     pub dzmedia_url: Option<String>,
+    /// Additional public Deezer proxy base URLs to try (auto-detects API shape).
+    pub deezer_instances: Option<Vec<String>>,
     /// Override the yt-dlp `-f` format selector entirely.
     pub ytdlp_format: Option<String>,
     /// Optional URL template returning a full-length Deezer stream for a track ID.
@@ -796,6 +798,7 @@ impl Default for Config {
             auto_advance: true,
             ytdlp_format: None,
             dzmedia_url: Some("https://lufts-dzmedia.fly.dev".into()),
+            deezer_instances: None,
             deezer_full_url_template: None,
             deezer_token: None,
             volume: 0.85,

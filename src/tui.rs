@@ -450,8 +450,9 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
     app.load_playlists(tx.clone());
     let warm_http = app.http.clone();
     tokio::spawn(async move {
-        let count = crate::yt_proxy::warm_up(&warm_http).await;
-        log::info!("discovered {count} public YouTube proxy instances");
+        let yt = crate::yt_proxy::warm_up(&warm_http).await;
+        let dz = crate::deezer_proxy::warm_up(&warm_http).await;
+        log::info!("discovered {yt} YouTube and {dz} Deezer public proxy instances");
     });
 
     while let Some(msg) = rx.recv().await {

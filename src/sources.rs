@@ -353,116 +353,16 @@ async fn deezer_full(
     })
 }
 
-/// Ask a dzmedia proxy (e.g. https://lufts-dzmedia.fly.dev) for a
-/// full-length Deezer stream URL. The proxy takes Deezer track ids plus a list
-/// of preferred formats and returns the Deezer media JSON containing streamable URLs.
+/// Resolve a full-length Deezer stream through any working public proxy
+/// (multi-instance discovery, multiple API shapes, verified audio bytes).
 async fn dzmedia(
     client: &reqwest::Client,
     track: &TrackInfo,
     cfg: &Config,
 ) -> Result<AudioSource, SourceError> {
-    let Some(endpoint) = cfg
-        .dzmedia_url
-        .as_ref()
-        .map(|b| b.trim_end_matches('/').to_string())
-    else {
-        return Err(SourceError::NoDeezerMatch("no dzmedia endpoint configured".into()));
-    };
-    let formats = cfg.audio_quality.dzmedia_formats();
-    let candidates = deezer_search(client, track).await?;
-    if candidates.is_empty() {
-        return Err(SourceError::NoDeezerMatch(track.display()));
-    }
-
-    let mut last_err = String::new();
-    // A candidate may be a valid Deezer track yet fail on the proxy (e.g. a
-    // cover or a version the license token can't serve), so try the top few.
-    for dz in candidates.iter().take(5) {
-        let body = serde_json::json!({
-            "formats": formats,
-            "ids": [dz.id]
-        });
-        let res = client
-            .post(format!("{endpoint}/get_url"))
-            .json(&body)
-            .send()
-            .await;
-        let text = match res {
-            Ok(r) if r.status().is_success() => match r.text().await {
-                Ok(t) => t,
-                Err(e) => {
-                    last_err = e.to_string();
-                    continue;
-                }
-            },
-            Ok(r) => {
-                last_err = format!("HTTP {}", r.status());
-                continue;
-            }
-            Err(e) => {
-                last_err = e.to_string();
-                continue;
-            }
-        };
-        let trimmed = text.trim();
-
-        // The proxy returns the raw JSON body from media.deezer.com:
-        // {"data":[{"media":[{"format":"FLAC","sources":[{"url":"https://..."}]}]}]}
-        // or {"errors":[{"code":1002,"message":"..."}]}
-        let url = if trimmed.starts_with('{') {
-            match serde_json::from_str::<serde_json::Value>(trimmed) {
-                Ok(v) => {
-                    if let Some(errs) = v.get("errors").and_then(|e| e.as_array()) {
-                        let first = errs.iter().next();
-                        let code = first.and_then(|e| e.get("code")).and_then(|c| c.as_i64());
-                        let msg = first
-                            .and_then(|e| e.get("message"))
-                            .and_then(|m| m.as_str())
-                            .unwrap_or("unknown dzmedia error");
-                        let code_str = code.map(|c| c.to_string()).unwrap_or_default();
-                        last_err = format!("dzmedia error ({code_str}): {msg}");
-                        continue;
-                    }
-                    v.get("data")
-                        .and_then(|d| d.as_array())
-                        .and_then(|arr| arr.iter().next())
-                        .and_then(|item| item.get("media"))
-                        .and_then(|m| m.as_array())
-                        .and_then(|arr| arr.iter().next())
-                        .and_then(|item| item.get("sources"))
-                        .and_then(|s| s.as_array())
-                        .and_then(|arr| arr.iter().next())
-                        .and_then(|s| s.get("url"))
-                        .and_then(|u| u.as_str())
-                        .map(str::to_string)
-                        .unwrap_or_default()
-                }
-                Err(e) => {
-                    last_err = e.to_string();
-                    continue;
-                }
-            }
-        } else {
-            trimmed.to_string()
-        };
-
-        if !url.is_empty() {
-            return Ok(AudioSource {
-                url,
-                headers: Vec::new(),
-                via: Source::Deezer,
-                label: format!("Deezer full track via dzmedia (id {})", dz.id),
-                deezer_id: Some(dz.id),
-                cached_path: None,
-            });
-        }
-        last_err = "empty stream URL".to_string();
-    }
-
-    Err(SourceError::NoSource(format!(
-        "no dzmedia stream for {} ({last_err})",
-        track.display()
-    )))
+    crate::deezer_proxy::resolve(client, track, cfg)
+        .await
+        .map_err(SourceError::NoSource)
 }
 
 /// Deezer 30s preview from the official public API.

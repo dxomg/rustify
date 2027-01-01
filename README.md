@@ -9,7 +9,8 @@ Inspired by [librespot](https://github.com/librespot-org/librespot), [echo-deeze
 ```
 Spotify (librespot-oauth PKCE + librespot spclient) ──► title / artist / album / ISRC / playlists / Liked Songs / search
                               │
-                              ├─► Deezer official API ──► 30s preview MP3 (or your own full-track endpoint)
+                              ├─► Deezer official API ──► 30s preview MP3 (catalogue lookup)
+                              ├─► public Deezer proxies ──► full-length FLAC/MP3
                               └─► public Invidious / Piped proxies ──► full-length audio-only stream
                                         │
                                         ▼
@@ -25,7 +26,7 @@ non-Premium accounts (this client never plays Spotify audio).
 ## Requirements
 
 - **Spotify account** (Free or Premium).
-- **No external tools to install** — YouTube Music audio is streamed through **public Invidious and Piped proxy instances** discovered automatically from their public registries; rustify never connects directly to youtube.com or googlevideo.com for audio. The best recently working proxies are remembered in `<config>/yt_proxies.json`.
+- **No external tools to install** — full-length Deezer and YouTube Music audio are streamed through **public community proxy instances** discovered automatically from public registries; rustify never connects directly to youtube.com or googlevideo.com for audio. The best recently working proxies are remembered in `<config>/deezer_proxies.json` and `<config>/yt_proxies.json`.
 - Rust toolchain (1.85+). On Windows, either MSVC Build Tools or the GNU toolchain plus MinGW `dlltool.exe`.
 
 ## Build
@@ -181,15 +182,30 @@ Source strategies:
 
 Deezer's public API only provides **30-second previews** without Deezer authentication. The Echo Deezer extension gets full FLAC/320k streams from a third-party `dzmedia` server; rustify ships one out of the box.
 
-### dzmedia (default, no setup needed)
+### Public Deezer proxies (default, no setup needed)
 
-`config.json` has `dzmedia_url` set to a public instance by default. This gives full-length MP3/FLAC streams with no account or token required:
+If you are using a public proxy, no account or token is required. The built-in
+`dzmedia_url` (default `https://lufts-dzmedia.fly.dev`) is tried first, followed
+by a rotating pool of public Deezer proxies discovered from the ArchiveTune/Natune
+Source Pool feed (`/api/instances/deezer`) plus built-in community endpoints:
+
+- **dzmedia `/get_url`**: `POST {base}/get_url` with Deezer track IDs + preferred formats, returning DPAPI-encrypted (`BF_CBC_STRIPE`) or plain CDN URLs.
+- **Already-decrypted stream instances**: `GET {base}/stream/?isrc={isrc}`, `/stream/{id}`, `/stream?i={isrc}`, or `/dl/{isrc}` — verified by checking the first 16 bytes for FLAC/MP3 audio magic.
+
+Working instances and their working API shape are remembered in
+`<config>/deezer_proxies.json` so subsequent tracks resolve immediately. You can
+add your own proxy base URLs in `config.json`:
 
 ```json
-{ "dzmedia_url": "https://lufts-dzmedia.fly.dev" }
+{
+  "dzmedia_url": "https://lufts-dzmedia.fly.dev",
+  "deezer_instances": ["https://your-proxy.example"]
+}
 ```
 
-Set it to `null` to disable dzmedia and fall back to the other strategies. Quality is mapped from `audio_quality` (low → MP3_64, medium → MP3_128, high → MP3_320, best → FLAC/MP3_320).
+Set `dzmedia_url` to `null` to skip the preferred instance and let the discovered
+pool handle everything. Quality is mapped from `audio_quality` (low → MP3_64,
+medium → MP3_128, high → MP3_320, best → FLAC/MP3_320).
 
 ### Custom Deezer endpoint
 
@@ -222,7 +238,7 @@ decoder. HE-AAC (`mp4a.40.5`) is explicitly skipped because it decodes to silenc
 
 Deezer's official API always returns its fixed 30-second preview; quality settings apply to YouTube Music, dzmedia, and a configured Deezer full-track endpoint.
 
-Other `config.json` keys: `spotify_client_id`, `oauth_port` (default `8989`), `dzmedia_url` (default `https://lufts-dzmedia.fly.dev`; set `null` to disable), `volume` (`0.0`–`1.0`). Legacy `ytdlp_binary`, `ytdlp_format`, and `ytm_search_prefix` keys are ignored.
+Other `config.json` keys: `spotify_client_id`, `oauth_port` (default `8989`), `dzmedia_url` (default `https://lufts-dzmedia.fly.dev`; set `null` to disable the preferred proxy), `deezer_instances` (extra public Deezer proxy base URLs), `volume` (`0.0`–`1.0`). Legacy `ytdlp_binary`, `ytdlp_format`, and `ytm_search_prefix` keys are ignored.
 
 ## Synced lyrics & visualizer
 
@@ -312,6 +328,7 @@ defaults. Example:
 ## Rate limits (429)
 
 - **Deezer public API**: search responses are cached in memory for the session, and HTTP 429 / `Quota limit exceeded` responses are retried with backoff. Press `r` to switch to `ytm` or `preview` if Deezer throttles your IP.
+- **Deezer (public proxies)**: rustify discovers community endpoints from the Source Pool `/api/instances/deezer` feed plus built-in seeds, tries multiple proxy API shapes (`/get_url` POST, `/stream/?isrc=`, `/stream/{id}`, `/stream?i=`, `/dl/{isrc}`), verifies real audio bytes, and remembers working instances in `<config>/deezer_proxies.json`. If all proxies are down, `auto` mode falls back to YouTube Music proxies and Deezer previews.
 - **YouTube Music (public proxies)**: rustify discovers instances from `api.invidious.io`, TeamPiped's public-instances list, and `jayxdcode/piped-instances`, tries up to ~25 of them per track, verifies the audio URL with a small range request, and remembers working instances in `<config>/yt_proxies.json`. If all proxies are temporarily down, `auto` mode falls back to Deezer previews.
 - Run with `RUST_LOG=warn` to see which service returned the 429.
 
