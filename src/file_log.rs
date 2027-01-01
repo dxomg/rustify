@@ -21,10 +21,13 @@ struct FileLogger {
 
 impl Log for FileLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
-        // Keep DEBUG for rustify's own timeline logs, but avoid noisy DEBUG
-        // traces from reqwest / librespot-core.
+        // Keep DEBUG for rustify's own timeline logs (binary crate modules are
+        // named `rich_presence`, `http_stream`, ... without a crate prefix),
+        // but avoid noisy DEBUG traces from external crates.
+        // Binary crate modules have simple targets (`rich_presence`,
+        // `http_stream`, ...), whereas external crates use `crate::module`.
         metadata.level() <= Level::Info
-            || (metadata.level() <= Level::Debug && metadata.target().starts_with("rustify"))
+            || (metadata.level() == Level::Debug && !metadata.target().contains("::"))
     }
 
     fn log(&self, record: &Record) {

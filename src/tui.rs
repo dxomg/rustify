@@ -344,6 +344,9 @@ struct App {
     overlay: Option<Overlay>,
     picker_track: Option<TrackInfo>,
     lyrics: Option<Lyrics>,
+    /// (unix seconds, Instant, player position) anchoring Discord timestamps.
+    /// Stable during continuous playback; cleared on seek/pause/track change.
+    presence_anchor: Option<(i64, std::time::Instant, Duration)>,
     rects: LayoutRects,
 }
 
@@ -451,6 +454,7 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         overlay: None,
         picker_track: None,
         lyrics: None,
+        presence_anchor: None,
         rects: LayoutRects::default(),
     };
     log::info!(
@@ -1232,6 +1236,7 @@ impl App {
         self.status = format!("Resolving audio for {}…", track.name);
         self.resolving = true;
         self.now_playing = Some(track.clone());
+        self.presence_anchor = None;
         self.audio_label = "resolving…".to_string();
         self.lyrics = None;
         self.player.stop();
@@ -1396,10 +1401,12 @@ impl App {
                     cur.saturating_sub(Duration::from_micros(offset_us.unsigned_abs()))
                 };
                 self.player.seek(target);
+                self.presence_anchor = None;
                 self.publish_media();
             }
             MediaCommand::SetPosition(us) => {
                 self.player.seek(Duration::from_micros(us.max(0) as u64));
+                self.presence_anchor = None;
                 self.publish_media();
             }
             MediaCommand::Volume(v) => {
@@ -1418,7 +1425,7 @@ impl App {
         }
     }
 
-    fn publish_media(&self) {
+    fn publish_media(&mut self) {
         let status = if self.now_playing.is_none() {
             "Stopped"
         } else if self.player.is_paused() {
@@ -1446,15 +1453,36 @@ impl App {
             volume: self.player.volume() as f64,
             cover_url: cover_url.clone(),
         });
-        // Derive Discord timestamps from the player's actual position, not from
-        // when the resolve started: this stays accurate across buffering,
-        // pausing/resuming and seeking.
-        let elapsed = self.player.position().as_secs() as i64;
+        // Anchor Discord timestamps to (wall clock, player position) so they
+        // stay stable during playback instead of oscillating at second
+        // boundaries, and resync immediately on seek/pause/resume/stall.
+        let pos = self.player.position();
+        let now_instant = std::time::Instant::now();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        let started_at = now.saturating_sub(elapsed);
+        let (anchor_wall, _, anchor_pos) = if status == "Playing" {
+            let anchor = match self.presence_anchor {
+                Some((wall, instant, anchor_pos)) => {
+                    let predicted = anchor_pos
+                        .saturating_add(now_instant.saturating_duration_since(instant));
+                    if pos.abs_diff(predicted) > Duration::from_millis(1500) {
+                        (now, now_instant, pos)
+                    } else {
+                        (wall, instant, anchor_pos)
+                    }
+                }
+                None => (now, now_instant, pos),
+            };
+            self.presence_anchor = Some(anchor);
+            anchor
+        } else {
+            self.presence_anchor = None;
+            (now, now_instant, pos)
+        };
+        let elapsed = anchor_pos.as_secs() as i64;
+        let started_at = anchor_wall.saturating_sub(elapsed);
         let total_secs = duration_us / 1_000_000;
         let ends_at = if status == "Playing" && total_secs > elapsed {
             started_at.saturating_add(total_secs)
@@ -1477,6 +1505,7 @@ impl App {
         self.player.stop();
         self.resolving = false;
         self.now_playing = None;
+        self.presence_anchor = None;
         self.status = "Stopped".into();
     }
 
@@ -2020,6 +2049,7 @@ impl App {
         let target = Duration::from_millis((ratio * track.duration_ms.max(0) as f64) as u64);
         self.player.seek(target);
         self.status = format!("Seeked to {:02}:{:02}", target.as_secs() / 60, target.as_secs() % 60);
+        self.presence_anchor = None;
         self.publish_media();
     }
 

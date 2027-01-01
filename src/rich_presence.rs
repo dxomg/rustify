@@ -17,6 +17,10 @@ use crate::config::Config;
 /// `rich_presence.discord_client_id` to use your own Discord application instead.
 pub const DEFAULT_DISCORD_CLIENT_ID: &str = "1522058393898975252";
 
+/// Discord ignores commands that reuse a nonce, so every SET_ACTIVITY needs a
+/// distinct one (even when two updates happen within the same second).
+static NONCE: AtomicU64 = AtomicU64::new(0);
+
 fn effective_client_id(cfg: &Config) -> Option<String> {
     if cfg.rich_presence.enabled {
         Some(
@@ -91,15 +95,16 @@ impl RichPresence {
                                 connected_id = Some(cid.clone());
                             }
                             Err(e) => {
-                                log::debug!("Discord IPC unavailable: {e}");
+                                log::warn!("Discord IPC unavailable: {e}");
                                 last_sent = seq;
                                 continue;
                             }
                         }
+                        log::info!("Discord IPC connected (client_id={cid})");
                     }
                     let payload = activity_payload(state.as_ref());
                     if let Err(e) = ipc.as_mut().unwrap().send(1, &payload) {
-                        log::debug!("Discord presence update failed, reconnecting: {e}");
+                        log::warn!("Discord presence update failed, reconnecting: {e}");
                         ipc = None;
                         connected_id = None;
                         if let Ok(mut c) = DiscordIpc::connect(&cid) {
@@ -107,6 +112,8 @@ impl RichPresence {
                             ipc = Some(c);
                             connected_id = Some(cid);
                         }
+                    } else {
+                        log::debug!("Discord presence published seq={seq}");
                     }
                     last_sent = seq;
                 }
@@ -171,13 +178,19 @@ impl RichPresence {
 }
 
 fn activity_payload(state: Option<&PresenceState>) -> serde_json::Value {
+    let nonce = format!(
+        "{}-{}-{}",
+        std::process::id(),
+        now_secs(),
+        NONCE.fetch_add(1, Ordering::Relaxed)
+    );
     serde_json::json!({
         "cmd": "SET_ACTIVITY",
         "args": {
             "pid": std::process::id(),
             "activity": state.map(build_activity)
         },
-        "nonce": now_secs().to_string()
+        "nonce": nonce
     })
 }
 
@@ -251,6 +264,13 @@ mod tests {
     fn clear_payload_uses_null_activity() {
         let p = activity_payload(None);
         assert_eq!(p["args"]["activity"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn consecutive_updates_have_unique_nonces() {
+        let a = activity_payload(None);
+        let b = activity_payload(None);
+        assert_ne!(a["nonce"], b["nonce"]);
     }
 
     #[test]
