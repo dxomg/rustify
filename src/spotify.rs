@@ -859,66 +859,6 @@ impl Spotify {
         Ok(serde_json::from_slice(&res)?)
     }
 
-    /// Call the Spotify Web API v1 with the stored OAuth access token.
-    async fn api(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        body: Option<serde_json::Value>,
-    ) -> Result<serde_json::Value, SpotifyError> {
-        let mut auth = load_auth()?.ok_or(SpotifyError::NotLoggedIn)?;
-        if auth.needs_refresh() && !auth.refresh_token.is_empty() {
-            auth = Auth::from_oauth(
-                &refresh_token(
-                    crate::config::DEFAULT_CLIENT_ID,
-                    &format!("http://127.0.0.1:{}/login", crate::config::DEFAULT_OAUTH_PORT),
-                    &auth.refresh_token,
-                )
-                .await?,
-            );
-            save_auth(&auth)?;
-        }
-        let mut req = self
-            .api_client
-            .request(method, format!("https://api.spotify.com/v1{path}"))
-            .bearer_auth(&auth.access_token);
-        if let Some(body) = body {
-            req = req.json(&body);
-        }
-        for attempt in 0..3 {
-            let res = req.try_clone().unwrap().send().await?;
-            let status = res.status();
-            let retry_after = res
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(1)
-                .clamp(1, 10);
-            let text = res.text().await?;
-            if status.as_u16() == 429 && attempt < 2 {
-                log::warn!("Spotify Web API 429; retrying after {retry_after}s");
-                tokio::time::sleep(Duration::from_secs(retry_after)).await;
-                continue;
-            }
-            if !status.is_success() {
-                let lower = text.to_ascii_lowercase();
-                if status.as_u16() == 403
-                    && (lower.contains("scope") || lower.contains("permission"))
-                {
-                    return Err(SpotifyError::InsufficientScope);
-                }
-                return Err(SpotifyError::Api(status.as_u16(), text));
-            }
-            return if text.trim().is_empty() {
-                Ok(serde_json::json!({}))
-            } else {
-                Ok(serde_json::from_str(&text)?)
-            };
-        }
-        Err(SpotifyError::Api(429, "rate limit persisted after retries".into()))
-    }
-
     fn playlist_id(uri: &str) -> Result<&str, SpotifyError> {
         uri.strip_prefix("spotify:playlist:")
             .ok_or_else(|| SpotifyError::InvalidUri(format!("not a playlist URI: {uri}")))
@@ -1185,60 +1125,91 @@ impl Spotify {
         Ok(())
     }
 
-    /// Followed artists as (name, uri) pairs.
+    const LIBRARY_V3_HASH: &str =
+        "866c12e82c0edea47a0b9e8f91f35602b6e6ce75740a6da2c790c0003a70fcd1";
+
+    /// Fetch one library shelf via pathfinder (no `api.spotify.com` 429s).
+    async fn library_v3(&self, filter: &str) -> Result<Vec<serde_json::Value>, SpotifyError> {
+        let v = self
+            .graph_call(
+                "libraryV3",
+                Self::LIBRARY_V3_HASH,
+                serde_json::json!({
+                    "filters": [filter],
+                    "order": "Recents",
+                    "textFilter": "",
+                    "features": ["LIKED_SONGS", "YOUR_EPISODES_V2", "PRERELEASES", "EVENTS"],
+                    "limit": 50,
+                    "offset": 0,
+                    "flatten": true,
+                    "expandedFolders": [],
+                    "folderUri": null,
+                    "includeFoldersWhenFlattening": false,
+                }),
+            )
+            .await?;
+        Ok(v.pointer("/data/me/libraryV3/items")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|it| it.get("item").cloned()).collect())
+            .unwrap_or_default())
+    }
+
+    /// Followed artists as (name, uri) pairs via pathfinder `libraryV3`.
     pub async fn followed_artists(&self) -> Result<Vec<(String, String)>, SpotifyError> {
         self.cached("followed_artists", |sp| async move { sp.followed_artists_uncached().await })
             .await
     }
 
     async fn followed_artists_uncached(&self) -> Result<Vec<(String, String)>, SpotifyError> {
-        let v = self
-            .api(reqwest::Method::GET, "/me/followed?type=artist&limit=50", None)
-            .await?;
-        Ok(v.pointer("/artists/items")
-            .and_then(|items| items.as_array())
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|it| {
-                        Some((
-                            it.get("name")?.as_str()?.to_string(),
-                            it.get("uri")?.as_str()?.to_string(),
-                        ))
-                    })
-                    .collect()
+        Ok(self
+            .library_v3("Artists")
+            .await?
+            .into_iter()
+            .filter_map(|item| {
+                let data = item.get("data")?;
+                let name = data
+                    .pointer("/profile/name")
+                    .or_else(|| data.get("name"))
+                    .and_then(|n| n.as_str())?;
+                let uri = item
+                    .get("_uri")
+                    .or_else(|| data.get("uri"))
+                    .and_then(|u| u.as_str())?;
+                Some((name.to_string(), uri.to_string()))
             })
-            .unwrap_or_default())
+            .collect())
     }
 
-    /// Saved albums as (name, uri) pairs (with artist name appended).
+    /// Saved albums as (name, uri) pairs via pathfinder `libraryV3`.
     pub async fn saved_albums(&self) -> Result<Vec<(String, String)>, SpotifyError> {
         self.cached("saved_albums", |sp| async move { sp.saved_albums_uncached().await })
             .await
     }
 
     async fn saved_albums_uncached(&self) -> Result<Vec<(String, String)>, SpotifyError> {
-        let v = self
-            .api(reqwest::Method::GET, "/me/albums?limit=50", None)
-            .await?;
-        Ok(v.get("items")
-            .and_then(|items| items.as_array())
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|it| {
-                        let album = it.get("album")?;
-                        let name = album.get("name")?.as_str()?;
-                        let uri = album.get("uri")?.as_str()?;
-                        let artist = album
-                            .pointer("/artists/0/name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        Some((format!("{name} — {artist}"), uri.to_string()))
-                    })
-                    .collect()
+        Ok(self
+            .library_v3("Albums")
+            .await?
+            .into_iter()
+            .filter_map(|item| {
+                let typename = item.get("__typename")?.as_str().unwrap_or("");
+                if !typename.contains("Album") {
+                    return None;
+                }
+                let data = item.get("data")?;
+                let name = data.get("name")?.as_str()?;
+                let uri = item
+                    .get("_uri")
+                    .or_else(|| data.get("uri"))
+                    .and_then(|u| u.as_str())?;
+                let artist = data
+                    .pointer("/artists/0/name")
+                    .or_else(|| data.pointer("/artist/name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                Some((format!("{name} — {artist}"), uri.to_string()))
             })
-            .unwrap_or_default())
+            .collect())
     }
 }
 
@@ -1300,6 +1271,19 @@ mod tests {
             let _ = sp.delete_playlist(&pl).await;
             result.expect("playlist edit mutations");
             eprintln!("spclient mutations ok: {name} {pl}");
+        });
+    }
+
+    #[test]
+    #[ignore = "requires Spotify login"]
+    fn library_v3_artists_albums_work() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let sp = Spotify::connect(&Config::default()).await.unwrap();
+            let artists = sp.followed_artists().await.expect("followed artists via pathfinder");
+            let albums = sp.saved_albums().await.expect("saved albums via pathfinder");
+            eprintln!("pathfinder library: {} artists, {} albums", artists.len(), albums.len());
+            assert!(!artists.is_empty(), "should load followed artists via libraryV3");
         });
     }
 
