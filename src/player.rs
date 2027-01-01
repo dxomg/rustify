@@ -3,7 +3,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -40,7 +40,9 @@ pub enum PlayerError {
 }
 
 struct Inner {
-    player: Mutex<Option<Player>>,
+    /// (playback generation, active player) — stale generations never mutate state.
+    player: Mutex<Option<(u64, Player)>>,
+    generation: AtomicU64,
     done: AtomicBool,
     paused: AtomicBool,
     volume_milli: AtomicU32,
@@ -61,6 +63,7 @@ impl AudioPlayer {
         Self {
             inner: Arc::new(Inner {
                 player: Mutex::new(None),
+                generation: AtomicU64::new(0),
                 done: AtomicBool::new(true),
                 paused: AtomicBool::new(false),
                 volume_milli: AtomicU32::new((volume.clamp(0.0, 1.0) * 1000.0) as u32),
@@ -87,7 +90,7 @@ impl AudioPlayer {
             .volume_milli
             .store((v * 1000.0) as u32, Ordering::Relaxed);
         if let Ok(guard) = self.inner.player.lock() {
-            if let Some(player) = guard.as_ref() {
+            if let Some((_, player)) = guard.as_ref() {
                 player.set_volume(v);
             }
         }
@@ -106,13 +109,13 @@ impl AudioPlayer {
             .player
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|p| p.get_pos()))
+            .and_then(|g| g.as_ref().map(|(_, p)| p.get_pos()))
             .unwrap_or(Duration::ZERO)
     }
 
     pub fn seek(&self, pos: Duration) {
         if let Ok(guard) = self.inner.player.lock() {
-            if let Some(player) = guard.as_ref() {
+            if let Some((_, player)) = guard.as_ref() {
                 let _ = player.try_seek(pos);
             }
         }
@@ -126,7 +129,7 @@ impl AudioPlayer {
         let paused = !self.is_paused();
         self.inner.paused.store(paused, Ordering::SeqCst);
         if let Ok(guard) = self.inner.player.lock() {
-            if let Some(player) = guard.as_ref() {
+            if let Some((_, player)) = guard.as_ref() {
                 if paused {
                     player.pause();
                 } else {
@@ -137,10 +140,11 @@ impl AudioPlayer {
     }
 
     pub fn stop(&self) {
+        self.inner.generation.fetch_add(1, Ordering::SeqCst);
         self.inner.paused.store(false, Ordering::SeqCst);
         self.inner.done.store(true, Ordering::SeqCst);
-        if let Ok(guard) = self.inner.player.lock() {
-            if let Some(player) = guard.as_ref() {
+        if let Ok(mut guard) = self.inner.player.lock() {
+            if let Some((_, player)) = guard.take() {
                 player.stop();
             }
         }
@@ -149,6 +153,7 @@ impl AudioPlayer {
     /// Start downloading and playing `source` on a background thread.
     /// Returns immediately; poll `is_done()` / `position()` from the UI loop.
     pub fn play(&self, source: AudioSource, cache_key: Option<String>) {
+        let gen = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.inner.done.store(false, Ordering::SeqCst);
         self.inner.paused.store(false, Ordering::SeqCst);
         if let Ok(mut e) = self.inner.error.lock() {
@@ -156,11 +161,13 @@ impl AudioPlayer {
         }
         let inner = self.inner.clone();
         std::thread::spawn(move || {
-            if let Err(err) = play_inner(&inner, &source, cache_key) {
-                if let Ok(mut e) = inner.error.lock() {
-                    *e = Some(err.to_string());
+            if let Err(err) = play_inner(&inner, &source, cache_key, gen) {
+                if inner.generation.load(Ordering::SeqCst) == gen {
+                    if let Ok(mut e) = inner.error.lock() {
+                        *e = Some(err.to_string());
+                    }
+                    inner.done.store(true, Ordering::SeqCst);
                 }
-                inner.done.store(true, Ordering::SeqCst);
             }
         });
     }
@@ -268,7 +275,12 @@ fn play_inner(
     inner: &Inner,
     source: &AudioSource,
     cache_key: Option<String>,
+    gen: u64,
 ) -> Result<(), PlayerError> {
+    let current = || inner.generation.load(Ordering::SeqCst) == gen;
+    if !current() {
+        return Ok(());
+    }
     // Keep the ALSA/WASAPI sink open across tracks so switching songs doesn't
     // close and reopen the device mid-transition.
     let mut sink_guard = inner
@@ -282,6 +294,12 @@ fn play_inner(
     let mut last_err = String::new();
     let mut ticket: Option<CacheTicket> = None;
     for attempt in 0..4 {
+        if !current() {
+            if let Some(t) = ticket.take() {
+                t.abort(cache::audio());
+            }
+            return Ok(());
+        }
         inner.stream_error.store(false, Ordering::SeqCst);
         if let Some(t) = ticket.take() {
             t.abort(cache::audio());
@@ -289,6 +307,12 @@ fn play_inner(
         let (decoder, new_ticket) =
             open_decoder(source, if resume_at.is_zero() { cache_key.clone() } else { None })?;
         ticket = new_ticket;
+        if !current() {
+            if let Some(t) = ticket.take() {
+                t.abort(cache::audio());
+            }
+            return Ok(());
+        }
         let playable: Box<dyn Source<Item = f32> + Send> = Box::new(AudioTap::new(
             decoder,
             inner.spectrum.clone(),
@@ -302,15 +326,19 @@ fn play_inner(
         if !resume_at.is_zero() {
             let _ = player.try_seek(resume_at);
         }
-        *inner.player.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? = Some(player);
+        *inner.player.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? =
+            Some((gen, player));
 
         let recovery_pos = loop {
+            if !current() {
+                break None;
+            }
             if inner.stream_error.load(Ordering::SeqCst) {
                 let pos = inner
                     .player
                     .lock()
                     .ok()
-                    .and_then(|g| g.as_ref().map(|p| p.get_pos()));
+                    .and_then(|g| g.as_ref().filter(|(pg, _)| *pg == gen).map(|(_, p)| p.get_pos()));
                 *inner.player.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? = None;
                 break pos;
             }
@@ -318,19 +346,29 @@ fn play_inner(
                 .player
                 .lock()
                 .ok()
-                .and_then(|g| g.as_ref().map(|p| p.empty()))
+                .and_then(|g| g.as_ref().filter(|(pg, _)| *pg == gen).map(|(_, p)| p.empty()))
                 .unwrap_or(true);
             if empty {
                 *inner.player.lock().map_err(|_| PlayerError::Sink("lock poisoned".into()))? = None;
-                inner.paused.store(false, Ordering::SeqCst);
-                inner.done.store(true, Ordering::SeqCst);
-                if let Some(t) = ticket.take() {
-                    t.commit(cache::audio());
+                if current() {
+                    inner.paused.store(false, Ordering::SeqCst);
+                    inner.done.store(true, Ordering::SeqCst);
+                    if let Some(t) = ticket.take() {
+                        t.commit(cache::audio());
+                    }
+                } else if let Some(t) = ticket.take() {
+                    t.abort(cache::audio());
                 }
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(80));
         };
+        if !current() {
+            if let Some(t) = ticket.take() {
+                t.abort(cache::audio());
+            }
+            return Ok(());
+        }
         if let Some(pos) = recovery_pos {
             resume_at = pos;
         }
