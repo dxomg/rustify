@@ -70,6 +70,7 @@ jobs:
           mkdir -p dist
           cp "target/${{ matrix.target }}/release/rustify" dist/
           cp README.md LICENSE dist/
+          chmod 755 "dist/rustify"
           tar -czf "rustify-${{ matrix.target }}.tar.gz" -C dist .
           sha256sum "rustify-${{ matrix.target }}.tar.gz" > "rustify-${{ matrix.target }}.sha256"
 

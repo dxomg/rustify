@@ -347,12 +347,14 @@ fn install_binary(binary: &[u8]) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        // `fs::write` creates 0644 files; preserve the executable bit before
-        // swapping the staged binary over the running one.
+        // `fs::write` creates 0644 files; add +x (like `chmod +x`) before swap.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
+            let mode = fs::metadata(&staged)
+                .map(|m| m.permissions().mode())
+                .unwrap_or(0o644);
+            fs::set_permissions(&staged, fs::Permissions::from_mode(mode | 0o111))
                 .map_err(|e| format!("cannot mark update executable: {e}"))?;
         }
         // On Unix, renaming over a running executable is allowed.
