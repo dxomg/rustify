@@ -4,7 +4,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use tokio::sync::mpsc;
@@ -58,7 +58,7 @@ pub struct RichPresence {
     tx: mpsc::UnboundedSender<(u64, Option<PresenceState>)>,
     client_id: Arc<Mutex<Option<String>>>,
     enabled: bool,
-    last: Arc<Mutex<Option<PresenceState>>>,
+    last: Arc<Mutex<Option<(Instant, PresenceState)>>>,
     seq: Arc<AtomicU64>,
 }
 
@@ -154,19 +154,29 @@ impl RichPresence {
         *self.last.lock().unwrap() = None;
     }
 
-    /// Publish a presence snapshot. Dedups identical snapshots — no periodic
-    /// keepalive resends, so Discord doesn't re-fetch the cover art mid-song.
-    /// Any song, play/pause, or timestamp change (including short seeks) resyncs.
+    /// Publish a presence snapshot. Song/play-pause changes send immediately;
+    /// timestamp-only changes are coalesced to at most one per 2 seconds so
+    /// Discord doesn't re-fetch cover art or rate-limit rapid SET_ACTIVITYs.
     pub fn update(&self, state: PresenceState) {
         if !self.enabled {
             return;
         }
         {
             let mut last = self.last.lock().unwrap();
-            if last.as_ref() == Some(&state) {
-                return;
+            if let Some((at, prev)) = last.as_ref() {
+                if prev == &state {
+                    return;
+                }
+                let same_song = prev.title == state.title
+                    && prev.artist == state.artist
+                    && prev.album == state.album
+                    && prev.cover_url == state.cover_url
+                    && prev.playing == state.playing;
+                if same_song && at.elapsed() < Duration::from_secs(2) {
+                    return;
+                }
             }
-            *last = Some(state.clone());
+            *last = Some((Instant::now(), state.clone()));
         }
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.tx.send((seq, Some(state)));
@@ -308,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn small_seek_resyncs_timestamps() {
+    fn throttles_same_song_and_sends_song_changes_immediately() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let rp = RichPresence {
             tx,
@@ -332,12 +342,17 @@ mod tests {
         rp.update(state.clone());
         assert!(rx.try_recv().is_err(), "identical state should be deduped");
 
-        // A 1-second forward seek shifts both timestamps; Discord must resync.
+        // Rapid timestamp-only jitter is coalesced instead of spamming Discord.
         state.started_at -= 1;
         state.ends_at -= 1;
+        rp.update(state.clone());
+        assert!(rx.try_recv().is_err(), "timestamp jitter should be throttled");
+
+        // Song changes bypass the throttle immediately.
+        state.title = "One More Time".into();
         rp.update(state);
-        let (_, sent) = rx.try_recv().expect("small seek must resync timestamps");
-        assert_eq!(sent.unwrap().started_at, 999);
+        let (_, sent) = rx.try_recv().expect("song change must send immediately");
+        assert_eq!(sent.unwrap().title, "One More Time");
     }
 }
 
@@ -351,6 +366,8 @@ fn now_secs() -> u64 {
 /// Minimal Discord IPC client (opaque pipe over Unix socket or Windows named pipe).
 struct DiscordIpc {
     stream: std::fs::File,
+    /// Serialize writes so a timed-out send can't interleave frames with the next.
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl DiscordIpc {
@@ -359,7 +376,10 @@ impl DiscordIpc {
         for i in 0..10 {
             match Self::open_pipe(i) {
                 Ok(stream) => {
-                    let mut ipc = Self { stream };
+                    let mut ipc = Self {
+                        stream,
+                        write_lock: Arc::new(Mutex::new(())),
+                    };
                     let handshake = serde_json::json!({ "v": 1, "client_id": client_id });
                     if let Err(e) = ipc.send(0, &handshake) {
                         last_err = Some(e);
@@ -438,6 +458,7 @@ impl DiscordIpc {
         frame.extend_from_slice(&op.to_le_bytes());
         frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
         frame.extend_from_slice(&body);
+        let _guard = self.write_lock.lock().unwrap();
         let mut stream = self.stream.try_clone()?;
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {

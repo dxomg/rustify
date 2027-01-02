@@ -1581,7 +1581,7 @@ impl App {
                 Some((wall, instant, anchor_pos)) => {
                     let predicted = anchor_pos
                         .saturating_add(now_instant.saturating_duration_since(instant));
-                    if pos.abs_diff(predicted) > Duration::from_millis(1500) {
+                    if pos.abs_diff(predicted) > Duration::from_secs(5) {
                         (now, now_instant, pos)
                     } else {
                         (wall, instant, anchor_pos)
