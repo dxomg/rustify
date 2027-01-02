@@ -237,8 +237,10 @@ fn build_activity(state: &PresenceState) -> serde_json::Value {
         activity["state_url"] = serde_json::json!(url);
     }
     if let Some(url) = &state.cover_url {
+        // External HTTPS URLs are proxied by Discord; `spotify:` asset keys are
+        // reserved for Discord's first-party integration and render blank here.
         activity["assets"] = serde_json::json!({
-            "large_image": cover_asset_key(url),
+            "large_image": url,
             "large_text": state.album
         });
     }
@@ -249,23 +251,6 @@ fn build_activity(state: &PresenceState) -> serde_json::Value {
         });
     }
     activity
-}
-
-/// Spotify CDN covers use Discord's native `spotify:<id>` asset key, the same
-/// format as Discord's built-in Spotify integration. Unlike proxying an external
-/// HTTPS URL on every SET_ACTIVITY, this key stays stable across timestamp
-/// updates (seek/pause) without re-fetching or dropping the album art.
-fn cover_asset_key(url: &str) -> String {
-    if let Some(id) = url.strip_prefix("https://i.scdn.co/image/") {
-        if (1..=64).contains(&id.len())
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            return format!("spotify:{id}");
-        }
-    }
-    url.to_string()
 }
 
 #[cfg(test)]
@@ -288,7 +273,7 @@ mod tests {
         assert_eq!(a["type"], 2);
         assert_eq!(a["details"], "Around the World");
         assert_eq!(a["state"], "Daft Punk"); // Spotify: artist only
-        assert_eq!(a["assets"]["large_image"], "spotify:abc");
+        assert_eq!(a["assets"]["large_image"], "https://i.scdn.co/image/abc");
         assert_eq!(a["assets"]["large_text"], "Homework");
         assert_eq!(a["timestamps"]["start"], 1000);
         assert_eq!(a["timestamps"]["end"], 1429);
@@ -313,18 +298,6 @@ mod tests {
     fn clear_payload_uses_null_activity() {
         let p = activity_payload(None);
         assert_eq!(p["args"]["activity"], serde_json::Value::Null);
-    }
-
-    #[test]
-    fn cover_asset_key_uses_spotify_prefix_only_for_cdn() {
-        assert_eq!(
-            cover_asset_key("https://i.scdn.co/image/ab67616d0000b2730ae4f4d42e4a09f3a29f64ad"),
-            "spotify:ab67616d0000b2730ae4f4d42e4a09f3a29f64ad"
-        );
-        assert_eq!(
-            cover_asset_key("https://example.com/cover.jpg"),
-            "https://example.com/cover.jpg"
-        );
     }
 
     #[test]
