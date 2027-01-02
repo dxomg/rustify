@@ -239,7 +239,7 @@ decoder. HE-AAC (`mp4a.40.5`) is explicitly skipped because it decodes to silenc
 
 Deezer's official API always returns its fixed 30-second preview; quality settings apply to YouTube Music, dzmedia, and a configured Deezer full-track endpoint.
 
-Other `config.json` keys: `spotify_client_id`, `oauth_port` (default `8989`), `dzmedia_url` (default `https://lufts-dzmedia.fly.dev`; set `null` to disable the preferred proxy), `deezer_instances` (extra public Deezer proxy base URLs), `volume` (`0.0`–`1.0`). Legacy `ytdlp_binary`, `ytdlp_format`, and `ytm_search_prefix` keys are ignored.
+Other `config.json` keys: `spotify_client_id`, `oauth_port` (default `8989`), `dzmedia_url` (default `https://lufts-dzmedia.fly.dev`; set `null` to disable the preferred proxy), `deezer_instances` (extra public Deezer proxy base URLs), `volume` (`0.0`–`1.0`).
 
 ## Synced lyrics & visualizer
 
@@ -308,7 +308,7 @@ is applied live and saved to `config.json` automatically.
 | --- | --- |
 | Theme | 8 presets (`default`, `dracula`, `nord`, `gruvbox`, `tokyo-night`, `solarized`, `rose-pine`, `monochrome`) plus per-slot `#rrggbb` overrides (`accent`, `highlight`, `info`, `fg`, `muted`, `dim`, `error`, `bar_bg`) and reset |
 | Lyrics | Enable/disable, font, line style, case, whole-line mode, source label, context lines, sync offset, provider order |
-| Audio | Default source, audio quality, volume, auto-advance, dzmedia URL, legacy yt-dlp format / YTM search prefix, stream headroom (MB) |
+| Audio | Default source, audio quality, volume, auto-advance, dzmedia URL, stream headroom (MB) |
 | UI | Main area width percentage (`40`–`85`), mouse support, status bar, help hint, Spotify recommendations on/off |
 | Cache | Song cache limit (`512 MB` default; accepts `MB`/`GB`, `0` = off), metadata TTL hours, clear song/metadata caches |
 | Integrations | Discord Rich Presence on/off and Discord application client ID |

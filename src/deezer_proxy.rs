@@ -589,7 +589,6 @@ mod tests {
 }
 
 #[cfg(test)]
-#[ignore = "requires network access to public Deezer proxies"]
 mod live_tests {
     use super::*;
 

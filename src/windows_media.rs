@@ -217,7 +217,6 @@ pub fn start(tx: mpsc::UnboundedSender<MediaCommand>) {
 }
 
 #[cfg(test)]
-#[ignore = "requires Windows SMTC and network"]
 mod tests {
     use super::*;
     use std::time::Duration;
@@ -267,7 +266,7 @@ pub fn update(state: &MediaState) {
     let thumbnail_url = if state.title.is_empty() {
         None
     } else {
-        state.cover_url.clone().filter(|u| cover_changed)
+        state.cover_url.clone().filter(|_| cover_changed)
     };
     let smtc_for_art = ctrl.smtc.clone();
 

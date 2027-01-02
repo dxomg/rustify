@@ -130,10 +130,6 @@ impl AudioCache {
         format!("{:016x}", hasher.finish())
     }
 
-    pub(crate) fn dir(&self) -> &Path {
-        &self.dir
-    }
-
     fn path(&self, key: &str) -> PathBuf {
         self.dir.join(format!("{key}.audio"))
     }
@@ -210,11 +206,6 @@ impl AudioCache {
             return None;
         }
         Some(path)
-    }
-
-    #[cfg(test)]
-    pub fn begin_write(&self, key: &str) -> io::Result<(PathBuf, fs::File)> {
-        self.begin_write_tagged(key)
     }
 
     /// Start a fresh partial cache file tagged with the resolved format fingerprint.

@@ -73,7 +73,6 @@ pub enum TextField {
     Dim,
     Error,
     BarBg,
-    YtdlpFormat,
     DzmediaUrl,
     CacheLimit,
     DiscordClientId,
@@ -91,7 +90,6 @@ impl TextField {
             Self::Dim => "dim color (#rrggbb)",
             Self::Error => "error color (#rrggbb)",
             Self::BarBg => "bar background (#rrggbb)",
-            Self::YtdlpFormat => "yt-dlp -f format",
             Self::DzmediaUrl => "dzmedia URL (blank = off)",
             Self::CacheLimit => "song cache limit (MB or GB, 0 = off)",
             Self::DiscordClientId => "Discord client ID (blank = built-in)",
@@ -109,7 +107,6 @@ impl TextField {
             Self::Dim => cfg.theme.dim.clone().unwrap_or_default(),
             Self::Error => cfg.theme.error.clone().unwrap_or_default(),
             Self::BarBg => cfg.theme.bar_bg.clone().unwrap_or_default(),
-            Self::YtdlpFormat => cfg.ytdlp_format.clone().unwrap_or_default(),
             Self::DzmediaUrl => cfg.dzmedia_url.clone().unwrap_or_default(),
             Self::CacheLimit => crate::cache::format_size_mb(cfg.cache.max_songs_mb),
             Self::DiscordClientId => cfg.rich_presence.discord_client_id.clone().unwrap_or_default(),
@@ -129,7 +126,6 @@ impl TextField {
             Self::Dim => cfg.theme.dim = opt,
             Self::Error => cfg.theme.error = opt,
             Self::BarBg => cfg.theme.bar_bg = opt,
-            Self::YtdlpFormat => cfg.ytdlp_format = opt,
             Self::DzmediaUrl => cfg.dzmedia_url = opt,
             Self::CacheLimit => {
                 cfg.cache.max_songs_mb =
@@ -161,7 +157,7 @@ impl SettingsTab {
         match self {
             Self::Theme => 10,
             Self::Lyrics => 12,
-            Self::Audio => 8,
+            Self::Audio => 6,
             Self::Ui => 5,
             Self::Cache => 4,
             Self::Integrations => 2,
@@ -220,9 +216,7 @@ fn row(cfg: &Config, tab: SettingsTab, idx: usize) -> Option<(String, String, Op
             2 => ("volume".into(), format!("{:.0}%", cfg.volume * 100.0), None),
             3 => ("auto advance".into(), on_off(cfg.auto_advance), None),
             4 => ("dzmedia URL".into(), cfg.dzmedia_url.clone().unwrap_or("(disabled)".into()), Some(TextField::DzmediaUrl)),
-            5 => ("yt-dlp format".into(), cfg.ytdlp_format.clone().unwrap_or("(auto)".into()), Some(TextField::YtdlpFormat)),
-            6 => ("ytm search prefix".into(), cfg.ytm_search_prefix.clone(), None),
-            7 => (
+            5 => (
                 "stream headroom".into(),
                 if cfg.stream_headroom_mb == 0 {
                     "off".into()
@@ -389,18 +383,10 @@ pub fn cycle(cfg: &mut Config, tab: SettingsTab, idx: usize, dir: i32) -> Option
                 cfg.auto_advance = !cfg.auto_advance;
                 None
             }
-            7 => {
+            5 => {
                 cfg.stream_headroom_mb =
                     (cfg.stream_headroom_mb as i64 + dir as i64 * 4).clamp(0, 128) as u64;
                 crate::http_stream::set_headroom_mb(cfg.stream_headroom_mb);
-                None
-            }
-            6 => {
-                cfg.ytm_search_prefix = if cfg.ytm_search_prefix == "ytsearch1" {
-                    "ytmusicsearch1".into()
-                } else {
-                    "ytsearch1".into()
-                };
                 None
             }
             _ => field,

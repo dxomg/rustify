@@ -61,8 +61,6 @@ pub enum SpotifyError {
     Json(#[from] serde_json::Error),
     #[error("invalid Spotify URI or query: {0}")]
     InvalidUri(String),
-    #[error("Spotify write permissions missing — run `rustify login` again to grant playlist/library access")]
-    InsufficientScope,
     #[error("Spotify API error ({0}): {1}")]
     Api(u16, String),
     #[error("Spotify request failed: {0}")]

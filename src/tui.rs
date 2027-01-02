@@ -55,7 +55,6 @@ enum SearchEntry {
 enum Msg {
     Key(CEvent),
     Tick,
-    Tracks(Vec<TrackInfo>),
     SearchResults(SearchResults),
     Playlists(Vec<(String, String)>),
     PlaylistsRefreshed(Vec<(String, String)>),
@@ -2252,7 +2251,6 @@ impl App {
         if matches!(
             msg,
             Msg::Key(_)
-                | Msg::Tracks(_)
                 | Msg::SearchResults(_)
                 | Msg::Playlists(_)
                 | Msg::PlaylistTracks(_, _, _)
@@ -2323,16 +2321,6 @@ impl App {
                         self.status = "Finished".into();
                     }
                 }
-            }
-            Msg::Tracks(tracks) => {
-                self.loading = false;
-                self.view = View::Search;
-                self.tracks = tracks.clone();
-                self.search_entries = tracks.into_iter().map(SearchEntry::Track).collect();
-                self.list_state.select(Some(0));
-                self.pane = Pane::List;
-                self.status = format!("{} Spotify track(s)", self.tracks.len());
-                self.refresh_liked(tx);
             }
             Msg::SearchResults(results) => {
                 self.loading = false;
@@ -2704,12 +2692,12 @@ impl App {
                 };
                 self.settings.text_edit = Some((field, field.get(&self.cfg)));
             }
-            settings_ui::SettingsTab::Audio if idx == 7 => {
+            settings_ui::SettingsTab::Audio if idx == 5 => {
                 let field = TextField::StreamHeadroom;
                 self.settings.text_edit = Some((field, field.get(&self.cfg)));
             }
-            settings_ui::SettingsTab::Audio if idx == 4 || idx == 5 => {
-                let field = if idx == 4 { TextField::DzmediaUrl } else { TextField::YtdlpFormat };
+            settings_ui::SettingsTab::Audio if idx == 4 => {
+                let field = TextField::DzmediaUrl;
                 self.settings.text_edit = Some((field, field.get(&self.cfg)));
             }
             settings_ui::SettingsTab::Cache if idx == 0 => {

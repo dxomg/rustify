@@ -78,23 +78,6 @@ impl AudioQuality {
         }
     }
 
-    /// yt-dlp format selector for audio-only streams. Opus-in-WebM is
-    /// supported through our WebM/Opus decoder and is often the highest
-    /// bitrate option on YouTube Music, while m4a/AAC is preferred at lower
-    /// quality tiers for broader compatibility.
-    #[allow(dead_code)]
-    pub fn ytdlp_format(self) -> &'static str {
-        match self {
-            // `worstaudio[acodec!=none]` picks YouTube's HE-AAC (mp4a.40.5)
-            // stream, which Symphonia cannot decode. Prefer low-bitrate
-            // WebM/Opus (handled by our pure-Rust Opus decoder), then AAC-LC.
-            Self::Low => "worstaudio[ext=webm][acodec=opus]/worstaudio[acodec=mp4a.40.2]/bestaudio[ext=m4a]/bestaudio",
-            Self::Medium => "bestaudio[abr<=130]/bestaudio[ext=m4a]/bestaudio",
-            Self::High => "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
-            Self::Best => "bestaudio/bestaudio[ext=m4a]",
-        }
-    }
-
     /// Quality hint passed to a custom Deezer endpoint via `{quality}`.
     pub fn deezer_hint(self) -> &'static str {
         match self {
@@ -768,10 +751,6 @@ pub struct Config {
     pub spotify_client_id: Option<String>,
     /// Port for the local OAuth callback server.
     pub oauth_port: u16,
-    /// Override the yt-dlp executable (name on PATH or absolute path).
-    pub ytdlp_binary: Option<String>,
-    /// yt-dlp search prefix, e.g. "ytsearch1" or "ytmusicsearch1".
-    pub ytm_search_prefix: String,
     /// Preferred audio quality: low, medium, high, best.
     pub audio_quality: AudioQuality,
     /// Default audio source on startup.
@@ -782,8 +761,6 @@ pub struct Config {
     pub dzmedia_url: Option<String>,
     /// Additional public Deezer proxy base URLs to try (auto-detects API shape).
     pub deezer_instances: Option<Vec<String>>,
-    /// Override the yt-dlp `-f` format selector entirely.
-    pub ytdlp_format: Option<String>,
     /// Optional URL template returning a full-length Deezer stream for a track ID.
     pub deezer_full_url_template: Option<String>,
     /// Optional token/path appended to the Deezer endpoint template via {token}.
@@ -843,12 +820,9 @@ impl Default for Config {
         Self {
             spotify_client_id: None,
             oauth_port: DEFAULT_OAUTH_PORT,
-            ytdlp_binary: None,
-            ytm_search_prefix: "ytsearch1".to_string(),
             audio_quality: AudioQuality::default(),
             source: Source::Auto,
             auto_advance: true,
-            ytdlp_format: None,
             dzmedia_url: Some("https://lufts-dzmedia.fly.dev".into()),
             deezer_instances: None,
             deezer_full_url_template: None,
@@ -919,11 +893,6 @@ mod tests {
         assert_eq!(AudioQuality::High.prev(), AudioQuality::Medium);
         assert_eq!(AudioQuality::Best.next(), AudioQuality::Low);
         assert!("bogus".parse::<AudioQuality>().is_err());
-        assert!(AudioQuality::Best.ytdlp_format().starts_with("bestaudio"));
-        for q in [AudioQuality::Low, AudioQuality::Medium, AudioQuality::High, AudioQuality::Best] {
-            assert!(q.ytdlp_format().contains("bestaudio") || q.ytdlp_format().contains("worstaudio"));
-        }
-        assert!(AudioQuality::Best.ytdlp_format().starts_with("bestaudio/"));
     }
 
     #[test]

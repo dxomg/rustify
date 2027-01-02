@@ -3325,7 +3325,6 @@ dependencies = [
  "tokio",
  "ttf-parser",
  "urlencoding",
- "vergen",
  "windows 0.61.3",
  "zbus",
  "zip",

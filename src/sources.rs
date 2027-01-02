@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
     sync::{Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -40,15 +39,6 @@ pub enum SourceError {
     Io(#[from] std::io::Error),
     #[error("config error: {0}")]
     Config(#[from] crate::config::ConfigError),
-    #[allow(dead_code)]
-    #[error("yt-dlp failed to start ({binary}): {err}")]
-    YtdlpSpawn { binary: String, err: std::io::Error },
-    #[allow(dead_code)]
-    #[error("could not download yt-dlp automatically: {0}")]
-    YtdlpInstall(String),
-    #[allow(dead_code)]
-    #[error("yt-dlp exited with status {status}: {stderr}")]
-    YtdlpFailed { status: String, stderr: String },
     #[error("no matching Deezer track found for {0}")]
     NoDeezerMatch(String),
     #[error("no audio source found for {0}")]
@@ -393,73 +383,6 @@ async fn deezer_preview(
         cached_path: None,
         fingerprint: None,
     })
-}
-
-/// Resolve the yt-dlp binary: use the configured override, or automatically
-/// download and refresh a standalone binary in rustify's config directory.
-#[allow(dead_code)]
-pub async fn ytdlp_binary(cfg: &Config) -> Result<PathBuf, SourceError> {
-    if let Some(override_bin) = &cfg.ytdlp_binary {
-        return Ok(PathBuf::from(override_bin));
-    }
-    static MANAGED: OnceLock<PathBuf> = OnceLock::new();
-    if let Some(path) = MANAGED.get() {
-        return Ok(path.clone());
-    }
-    let dir = crate::config::Config::dir()?.join("bin");
-    let exe = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
-    let expected = dir.join(exe);
-    let fresh = std::fs::metadata(&expected).ok().and_then(|m| m.modified().ok()).is_some_and(
-        |t| t.elapsed().unwrap_or(Duration::MAX) < Duration::from_secs(14 * 24 * 3600),
-    );
-    let path = if fresh {
-        expected
-    } else {
-        let asset = if cfg!(windows) {
-            "yt-dlp.exe"
-        } else if cfg!(target_os = "macos") {
-            "yt-dlp_macos"
-        } else {
-            "yt-dlp_linux"
-        };
-        log::info!("Downloading {asset} to {}…", dir.display());
-        let client = reqwest::Client::builder()
-            .user_agent("rustify/0.1")
-            .build()?;
-        let release: serde_json::Value = client
-            .get("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest")
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let url = release
-            .get("assets")
-            .and_then(|a| a.as_array())
-            .and_then(|assets| assets.iter().find(|a| a["name"].as_str() == Some(asset)))
-            .and_then(|a| a["browser_download_url"].as_str())
-            .ok_or_else(|| SourceError::YtdlpInstall(format!("release asset {asset} not found")))?;
-        let bytes = client
-            .get(url)
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
-        std::fs::create_dir_all(&dir)?;
-        let tmp = dir.join(format!("{exe}.part"));
-        std::fs::write(&tmp, &bytes)?;
-        std::fs::rename(&tmp, &expected)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&expected, std::fs::Permissions::from_mode(0o755))?;
-        }
-        log::info!("Installed yt-dlp ({})", release["tag_name"].as_str().unwrap_or("?"));
-        expected
-    };
-    let _ = MANAGED.set(path.clone());
-    Ok(path)
 }
 
 async fn ytm(

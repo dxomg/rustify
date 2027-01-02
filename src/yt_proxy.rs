@@ -829,10 +829,7 @@ mod tests {
 }
 
 #[cfg(test)]
-#[ignore = "requires network access to public YouTube proxies"]
 mod live_tests {
-    use crate::config::{AudioQuality, Config, Source};
-
     use super::*;
 
     #[test]
@@ -880,7 +877,6 @@ mod live_tests {
             eprintln!("OK   {artist} - {title}: {} -> {}", src.label, &src.url[..src.url.len().min(100)]);
             let decoded = rt.block_on(async {
                 tokio::task::spawn_blocking(move || {
-                    use rodio::Source;
                     let cache_key = crate::cache::audio().key(
                     "spotify:track:ytm-live-test",
                     &cfg.audio_quality.to_string(),
@@ -904,6 +900,7 @@ mod live_tests {
     #[test]
     #[ignore = "requires network access to public YouTube proxies"]
     fn resolves_and_proxies_low_and_high_quality() {
+        use crate::config::Source;
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let client = reqwest::Client::new();
@@ -927,7 +924,6 @@ mod live_tests {
                 assert!(is_proxied(&src.url), "must not point at YouTube directly: {}", src.url);
                 eprintln!("{quality}: {} -> {}", src.label, &src.url[..src.url.len().min(90)]);
                 tokio::task::spawn_blocking(move || {
-                    use rodio::Source;
                     let (mut decoder, _) = crate::player::open_decoder(&src, None)
                         .expect("open proxied stream");
                     let samples: Vec<f32> = decoder.by_ref().take(4800).collect();

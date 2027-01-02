@@ -609,9 +609,9 @@ mod tests {
     #[test]
     fn stripe_decrypt_roundtrip() {
         let key = track_key(3129775);
-        let mut plain: [u8; STRIPE] = std::array::from_fn(|i| (i % 251) as u8);
+        let plain: [u8; STRIPE] = std::array::from_fn(|i| (i % 251) as u8);
         let mut enc = plain;
-        let mut cipher = Blowfish::<BigEndian>::new_from_slice(&key).unwrap();
+        let cipher = Blowfish::<BigEndian>::new_from_slice(&key).unwrap();
         let mut prev = CIPHER_IV;
         for i in (0..STRIPE).step_by(8) {
             let mut pt: [u8; 8] = enc[i..i + 8].try_into().unwrap();
