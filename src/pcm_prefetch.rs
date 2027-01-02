@@ -236,9 +236,14 @@ impl Source for PcmSource {
         let (lock, cv) = &*self.state;
         let mut s = lock.lock().unwrap();
         s.samples.clear();
+        s.samples.clear();
         s.seek = Some(pos);
         s.seek_done = false;
         s.seek_error = None;
+        // The decoder may have reached EOF before the seek was requested;
+        // clear the flag now so `next()` waits for the seek instead of ending
+        // playback. The worker restores the previous state if seek fails.
+        s.eof = false;
         cv.notify_one();
         Ok(())
     }
@@ -276,6 +281,22 @@ mod tests {
         assert_eq!(pcm.next(), Some(0.0));
         pcm.try_seek(Duration::from_millis(500)).unwrap();
         let after = pcm.next().unwrap();
+        assert!((after - 0.5).abs() < 0.001, "unexpected sample {after}");
+    }
+
+    #[test]
+    fn seek_after_eof_resumes_playback() {
+        let samples: Vec<f32> = (0..44_100).map(|i| i as f32 / 44_100.0).collect();
+        let buf = SamplesBuffer::new(
+            std::num::NonZeroU16::new(1).unwrap(),
+            std::num::NonZeroU32::new(44_100).unwrap(),
+            samples,
+        );
+        let mut pcm = PcmSource::spawn(Box::new(buf));
+        // Drain to EOF before seeking (worker may set `eof` before the seek).
+        while pcm.next().is_some() {}
+        pcm.try_seek(Duration::from_millis(500)).unwrap();
+        let after = pcm.next().expect("seek after EOF must resume playback");
         assert!((after - 0.5).abs() < 0.001, "unexpected sample {after}");
     }
 

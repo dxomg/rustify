@@ -28,6 +28,8 @@ pub struct MediaState {
     pub duration_us: i64,
     pub position_us: i64,
     pub volume: f64,
+    /// Used by Windows SMTC album art; unused on Linux MPRIS2.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub cover_url: Option<String>,
 }
 

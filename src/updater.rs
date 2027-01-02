@@ -2,13 +2,7 @@
 //! Both channels verify the downloaded archive's SHA256 against `SHA256SUMS.txt`
 //! published with the release before installing anything.
 
-use std::{
-    fs,
-    io::Read,
-    path::Path,
-    process::Stdio,
-    time::Duration,
-};
+use std::{fs, io::Read, path::Path, time::Duration};
 
 use sha2::{Digest, Sha256};
 
@@ -325,6 +319,7 @@ fn install_binary(binary: &[u8]) -> Result<(), String> {
 
     #[cfg(windows)]
     {
+        use std::process::Stdio;
         // Windows locks the running exe: spawn a detached PowerShell helper
         // that waits for this PID to exit, swaps the file, and relaunches.
         let exe_s = exe.to_string_lossy().replace('\'', "''");
