@@ -2,7 +2,13 @@
 //! Both channels verify the downloaded archive's SHA256 against `SHA256SUMS.txt`
 //! published with the release before installing anything.
 
-use std::{fs, io::Read, path::Path, time::Duration};
+use std::{
+    fs,
+    io::Read,
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
 
 use sha2::{Digest, Sha256};
 
@@ -325,18 +331,30 @@ fn install_binary(binary: &[u8]) -> Result<(), String> {
         let staged_s = staged.to_string_lossy().replace('\'', "''");
         let pid = std::process::id();
         let cmd = format!(
-            "while (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 200 }}; \
+            "$deadline = (Get-Date).AddSeconds(30); \
+             while ((Get-Process -Id {pid} -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {{ Start-Sleep -Milliseconds 200 }}; \
              Move-Item -Force -LiteralPath '{staged_s}' -Destination '{exe_s}'; \
              Start-Process -FilePath '{exe_s}'"
         );
         std::process::Command::new("powershell")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("cannot spawn update helper: {e}"))?;
         Ok(())
     }
     #[cfg(not(windows))]
     {
+        // `fs::write` creates 0644 files; preserve the executable bit before
+        // swapping the staged binary over the running one.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("cannot mark update executable: {e}"))?;
+        }
         // On Unix, renaming over a running executable is allowed.
         fs::rename(&staged, &exe).map_err(|e| format!("cannot replace executable: {e}"))?;
         Ok(())

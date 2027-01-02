@@ -2568,6 +2568,11 @@ impl App {
                         log::info!("{msg}");
                         self.status = msg;
                         self.update_available = None;
+                        // On Windows the detached helper swaps the binary and
+                        // relaunches once this process exits.
+                        if cfg!(windows) {
+                            self.should_quit = true;
+                        }
                     }
                     Err(err) => {
                         log::warn!("update install failed: {err}");
