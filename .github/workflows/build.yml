@@ -53,7 +53,15 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Run unit tests
-        run: cargo test --locked --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --target ${{ matrix.target }} 2>&1 | tee test-output.txt || {
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            tail -80 test-output.txt >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
 
       - name: Package Linux archive
         if: runner.os == 'Linux'
