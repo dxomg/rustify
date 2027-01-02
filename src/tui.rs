@@ -2671,7 +2671,10 @@ impl App {
         let tab = self.settings.tab;
         let idx = self.settings.selected;
         match tab {
-            settings_ui::SettingsTab::Updates | settings_ui::SettingsTab::Credits => {}
+            settings_ui::SettingsTab::Updates if idx == 2 => {
+                self.check_or_install_update(tx.clone());
+            }
+            settings_ui::SettingsTab::Credits => {}
             settings_ui::SettingsTab::Keys => {
                 if let Some(action) = Action::ALL.get(idx).copied() {
                     self.settings.rebind = Some(action);
@@ -2713,9 +2716,6 @@ impl App {
             settings_ui::SettingsTab::Integrations if idx == 1 => {
                 let field = TextField::DiscordClientId;
                 self.settings.text_edit = Some((field, field.get(&self.cfg)));
-            }
-            settings_ui::SettingsTab::Updates if idx == 2 => {
-                self.check_or_install_update(tx.clone());
             }
             _ => {
                 self.settings_change(1, tx);
