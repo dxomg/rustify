@@ -2883,19 +2883,19 @@ impl App {
                 }
                 Some(Action::PlayPause) => self.toggle_pause(),
                 Some(Action::LyricsEarlier) => {
-                    self.cfg.lyrics.offset_ms -= 100;
-                    self.save_cfg();
-                    self.status = format!("Lyrics offset {:+} ms", self.cfg.lyrics.offset_ms);
+                    let uri = self.now_playing.as_ref().map(|t| t.uri.as_str()).unwrap_or("");
+                    let off = crate::lyrics::adjust_song_offset(uri, -100, self.cfg.lyrics.offset_ms);
+                    self.status = format!("Lyrics offset {:+} ms (this song)", off);
                 }
                 Some(Action::LyricsLater) => {
-                    self.cfg.lyrics.offset_ms += 100;
-                    self.save_cfg();
-                    self.status = format!("Lyrics offset {:+} ms", self.cfg.lyrics.offset_ms);
+                    let uri = self.now_playing.as_ref().map(|t| t.uri.as_str()).unwrap_or("");
+                    let off = crate::lyrics::adjust_song_offset(uri, 100, self.cfg.lyrics.offset_ms);
+                    self.status = format!("Lyrics offset {:+} ms (this song)", off);
                 }
                 Some(Action::LyricsReset) => {
-                    self.cfg.lyrics.offset_ms = 0;
-                    self.save_cfg();
-                    self.status = "Lyrics offset reset".into();
+                    let uri = self.now_playing.as_ref().map(|t| t.uri.as_str()).unwrap_or("");
+                    crate::lyrics::reset_song_offset(uri);
+                    self.status = "Lyrics offset reset to default".into();
                 }
                 Some(Action::RefreshMeta) => {}
                 _ => match key.code {
@@ -2929,14 +2929,14 @@ impl App {
                         self.save_cfg();
                     }
                     KeyCode::Char('<') => {
-                        self.cfg.lyrics.offset_ms -= 1000;
-                        self.save_cfg();
-                        self.status = format!("Lyrics offset {:+} ms", self.cfg.lyrics.offset_ms);
+                        let uri = self.now_playing.as_ref().map(|t| t.uri.as_str()).unwrap_or("");
+                        let off = crate::lyrics::adjust_song_offset(uri, -1000, self.cfg.lyrics.offset_ms);
+                        self.status = format!("Lyrics offset {:+} ms (this song)", off);
                     }
                     KeyCode::Char('>') => {
-                        self.cfg.lyrics.offset_ms += 1000;
-                        self.save_cfg();
-                        self.status = format!("Lyrics offset {:+} ms", self.cfg.lyrics.offset_ms);
+                        let uri = self.now_playing.as_ref().map(|t| t.uri.as_str()).unwrap_or("");
+                        let off = crate::lyrics::adjust_song_offset(uri, 1000, self.cfg.lyrics.offset_ms);
+                        self.status = format!("Lyrics offset {:+} ms (this song)", off);
                     }
                     KeyCode::Char('r') => {
                         crate::lyrics::invalidate_cache();
@@ -4272,7 +4272,8 @@ fn draw_lyrics(f: &mut Frame, app: &mut App) {
         height: inner.height.saturating_sub(status_h + viz_h),
     };
 
-    let pos_ms = (app.player.position().as_millis() as i64 + settings.offset_ms).max(0) as u64;
+    let offset_ms = crate::lyrics::effective_offset(&track.uri, settings.offset_ms);
+    let pos_ms = (app.player.position().as_millis() as i64 + offset_ms).max(0) as u64;
     let active_style = Style::default().fg(colors.highlight).add_modifier(Modifier::BOLD);
     let sung_style = Style::default().fg(colors.highlight);
     let dim_style = Style::default().fg(colors.dim);
@@ -4316,37 +4317,39 @@ fn draw_lyrics(f: &mut Frame, app: &mut App) {
                     giant.push((settings.case.apply(&next.text), dim_style));
                 }
             } else if settings.whole_lines && has_words && settings.line_style != LineStyle::Plain {
-                // Whole line with per-word progress styling.
+                // Whole line with per-word progress styling, matching
+                // terminal-lyrics' highlight / reveal / brighten modes.
                 for (wi, word) in line.words.iter().enumerate() {
-                    let text = settings.case.apply(&word.text);
-                    let style = match settings.line_style {
+                    let sung = active_word.is_some_and(|aw| wi <= aw);
+                    match settings.line_style {
                         LineStyle::Highlight => {
-                            if Some(wi) == active_word {
+                            let style = if Some(wi) == active_word {
                                 Style::default().fg(colors.info).add_modifier(Modifier::BOLD)
-                            } else if active_word.is_some_and(|aw| wi <= aw) {
+                            } else if sung {
                                 sung_style
                             } else {
                                 dim_style
-                            }
+                            };
+                            giant.push((settings.case.apply(&word.text), style));
+                            giant.push((" ".into(), Style::default()));
                         }
                         LineStyle::Reveal => {
-                            if active_word.is_some_and(|aw| wi <= aw) {
-                                active_style
-                            } else {
-                                dim_style
+                            // Upcoming words pop in one at a time as they're sung.
+                            if sung {
+                                giant.push((settings.case.apply(&word.text), active_style));
+                                giant.push((" ".into(), Style::default()));
                             }
                         }
                         LineStyle::Brighten => {
-                            if active_word.is_some_and(|aw| wi <= aw) {
-                                active_style
-                            } else {
-                                dim_style
-                            }
+                            // The whole line starts faint and each word lights up.
+                            giant.push((
+                                settings.case.apply(&word.text),
+                                if sung { active_style } else { dim_style },
+                            ));
+                            giant.push((" ".into(), Style::default()));
                         }
-                        LineStyle::Plain => active_style,
-                    };
-                    giant.push((text, style));
-                    giant.push((" ".into(), Style::default()));
+                        LineStyle::Plain => {}
+                    }
                 }
             } else {
                 giant.push((settings.case.apply(&line.text), active_style));
@@ -4416,7 +4419,7 @@ fn draw_lyrics(f: &mut Frame, app: &mut App) {
         format!(
             " {}  offset {:+}ms ",
             app.lyrics.as_ref().map(|l| l.source.as_str()).unwrap_or(""),
-            settings.offset_ms
+            offset_ms
         )
     } else {
         String::new()

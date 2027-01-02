@@ -159,7 +159,8 @@ impl FromStr for Source {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum LyricsFont {
-    /// Regular terminal text.
+    /// Smallest single-row text (called `mini` in terminal-lyrics).
+    #[serde(alias = "mini")]
     Normal,
     /// Larger spaced-out text.
     Compact,
@@ -169,11 +170,12 @@ pub enum LyricsFont {
 }
 
 impl LyricsFont {
+    /// Same cycle as terminal-lyrics: block → compact → mini.
     pub fn next(self) -> Self {
         match self {
-            Self::Normal => Self::Compact,
-            Self::Compact => Self::Block,
-            Self::Block => Self::Normal,
+            Self::Block => Self::Compact,
+            Self::Compact => Self::Normal,
+            Self::Normal => Self::Block,
         }
     }
 }
@@ -181,7 +183,7 @@ impl LyricsFont {
 impl std::fmt::Display for LyricsFont {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Normal => "normal",
+            Self::Normal => "mini",
             Self::Compact => "compact",
             Self::Block => "block",
         })
@@ -223,6 +225,7 @@ impl std::fmt::Display for LineStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LyricsCase {
+    #[serde(alias = "original")]
     AsWritten,
     #[default]
     Lower,

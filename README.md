@@ -291,11 +291,11 @@ Lyrics appearance and sync can be customized in the settings menu or in `config.
 | Field | Values | Effect |
 | --- | --- | --- |
 | `font` | `normal`, `compact`, `block` | `block` renders giant half-block pixel letters (`▀ ▄ █`) for the active line |
-| `line_style` | `highlight`, `reveal`, `brighten`, `plain` | How the active line progresses as the song plays |
+| `line_style` | `highlight`, `reveal`, `brighten`, `plain` | `highlight`: sung words light up; `reveal`: upcoming words appear as sung; `brighten`: faint line that lights up word by word; `plain`: static line |
 | `case` | `as_written`, `lower`, `upper` | Letter case of displayed lyrics |
 | `whole_lines` | `true` / `false` | Highlight the whole active line instead of individual words |
 | `context_lines` | `0`–`20` | Lines of context around the active line |
-| `offset_ms` | `-10000`–`10000` | Global sync offset; adjust with `,` / `.` / `0` in the lyrics view |
+| `offset_ms` | `-10000`–`10000` | Global sync offset (default for songs without a tuned offset); `,` / `.` / `<` / `>` tune the current song and save it to `lyric_offsets.json`, `0` resets it to the global default |
 
 ## Customization (settings menu)
 

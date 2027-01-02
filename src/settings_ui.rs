@@ -427,9 +427,9 @@ pub fn cycle(cfg: &mut Config, tab: SettingsTab, idx: usize, dir: i32) -> Option
 
 fn prev_font(f: LyricsFont) -> LyricsFont {
     match f {
-        LyricsFont::Normal => LyricsFont::Block,
-        LyricsFont::Compact => LyricsFont::Normal,
-        LyricsFont::Block => LyricsFont::Compact,
+        LyricsFont::Block => LyricsFont::Normal,
+        LyricsFont::Normal => LyricsFont::Compact,
+        LyricsFont::Compact => LyricsFont::Block,
     }
 }
 fn prev_style(s: LineStyle) -> LineStyle {
@@ -544,6 +544,8 @@ mod tests {
     fn cycling_lyrics_and_audio_settings() {
         let mut cfg = Config::default();
         assert_eq!(cfg.lyrics.font, LyricsFont::Block);
+        assert_eq!(cycle(&mut cfg, SettingsTab::Lyrics, 1, 1), None);
+        assert_eq!(cfg.lyrics.font, LyricsFont::Compact);
         assert_eq!(cycle(&mut cfg, SettingsTab::Lyrics, 1, 1), None);
         assert_eq!(cfg.lyrics.font, LyricsFont::Normal);
         assert_eq!(cycle(&mut cfg, SettingsTab::Lyrics, 7, 1), None);

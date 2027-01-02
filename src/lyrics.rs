@@ -1,5 +1,7 @@
 use std::{
     collections::HashMap,
+    fs,
+    path::PathBuf,
     sync::{Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -75,6 +77,54 @@ fn cache() -> &'static Mutex<HashMap<String, (Instant, CacheValue)>> {
 pub fn invalidate_cache() {
     if let Ok(mut c) = cache().lock() {
         c.clear();
+    }
+}
+
+/// Per-song sync offsets, like terminal-lyrics: tuning a song is remembered
+/// for that track, and `0` forgets the song's tuning and returns to the default.
+fn offsets_path() -> Option<PathBuf> {
+    crate::config::Config::dir().ok().map(|d| d.join("lyric_offsets.json"))
+}
+
+fn song_offsets() -> &'static Mutex<HashMap<String, i64>> {
+    static OFFSETS: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+    OFFSETS.get_or_init(|| {
+        let loaded = offsets_path()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        Mutex::new(loaded)
+    })
+}
+
+fn save_song_offsets(map: &HashMap<String, i64>) {
+    if let Some(path) = offsets_path() {
+        if let Ok(json) = serde_json::to_string(map) {
+            let _ = fs::write(path, json);
+        }
+    }
+}
+
+pub fn effective_offset(uri: &str, default_ms: i64) -> i64 {
+    song_offsets()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(uri).copied())
+        .unwrap_or(default_ms)
+}
+
+pub fn adjust_song_offset(uri: &str, delta_ms: i64, default_ms: i64) -> i64 {
+    let mut map = song_offsets().lock().unwrap();
+    let next = map.get(uri).copied().unwrap_or(default_ms) + delta_ms;
+    map.insert(uri.to_string(), next);
+    save_song_offsets(&map);
+    next
+}
+
+pub fn reset_song_offset(uri: &str) {
+    let mut map = song_offsets().lock().unwrap();
+    if map.remove(uri).is_some() {
+        save_song_offsets(&map);
     }
 }
 
@@ -579,5 +629,16 @@ mod tests {
                 lyrics.lines.iter().any(|l| !l.words.is_empty())
             );
         }
+    }
+
+    #[test]
+    fn per_song_offsets_override_and_reset() {
+        let uri = "spotify:track:rustify-offset-test";
+        assert_eq!(effective_offset(uri, 250), 250);
+        assert_eq!(adjust_song_offset(uri, 100, 250), 350);
+        assert_eq!(effective_offset(uri, 250), 350);
+        assert_eq!(adjust_song_offset(uri, -1000, 250), -650);
+        reset_song_offset(uri);
+        assert_eq!(effective_offset(uri, 250), 250);
     }
 }
