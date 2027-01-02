@@ -38,6 +38,7 @@ use crate::{
     sources::{self, AudioSource},
     spotify::{AlbumView, ArtistView, Discovery, SearchResults, Spotify, SpotifyError, TrackInfo},
     theme::ThemeColors,
+    updater::{self, UpdateInfo},
 };
 
 type TuiResult = Result<(), Box<dyn std::error::Error>>;
@@ -73,6 +74,8 @@ enum Msg {
     AudioReady(u64),
     Lyrics(Option<Lyrics>, u64),
     ResolveError(String, u64),
+    UpdateCheck(Result<Option<UpdateInfo>, String>),
+    UpdateInstalled(Result<String, String>),
     Error(String),
 }
 
@@ -362,6 +365,7 @@ struct App {
     last_saved_pos_ms: u64,
     /// Queue URIs last written to `last_played.json` (forces save on queue edits).
     last_saved_queue: Vec<String>,
+    update_available: Option<UpdateInfo>,
     rects: LayoutRects,
 }
 
@@ -473,6 +477,7 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         presence_anchor: None,
         last_saved_pos_ms: 0,
         last_saved_queue: Vec::new(),
+        update_available: None,
         rects: LayoutRects::default(),
     };
     log::info!(
@@ -494,6 +499,15 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
             crate::http_stream::preconnect(&host);
         }
     });
+    if app.cfg.update_channel != crate::config::UpdateChannel::Off {
+        let boot_tx = tx.clone();
+        let channel = app.cfg.update_channel;
+        tokio::spawn(async move {
+            if let Ok(Some(info)) = updater::check(channel).await {
+                let _ = boot_tx.send(Msg::UpdateCheck(Ok(Some(info))));
+            }
+        });
+    }
 
     if let Some(last) = crate::last_played::load() {
         let pos = Duration::from_millis(
@@ -804,6 +818,30 @@ impl App {
             View::Artist if !self.artist_tab => self.tracks.get(self.selected()).cloned(),
             _ => None,
         }
+    }
+
+    /// Check the configured channel, or download/verify/install a found update.
+    fn check_or_install_update(&mut self, tx: mpsc::UnboundedSender<Msg>) {
+        if let Some(info) = self.update_available.take() {
+            self.status = format!("Downloading and verifying {} (SHA256)…", info.label);
+            self.loading = true;
+            tokio::spawn(async move {
+                let res = updater::download_and_install(&info).await;
+                let _ = tx.send(Msg::UpdateInstalled(res));
+            });
+            return;
+        }
+        let channel = self.cfg.update_channel;
+        if channel == crate::config::UpdateChannel::Off {
+            self.status = "Updates are off (Settings → Integrations → update channel)".into();
+            return;
+        }
+        self.status = format!("Checking for {channel:?} updates…");
+        self.loading = true;
+        tokio::spawn(async move {
+            let res = updater::check(channel).await;
+            let _ = tx.send(Msg::UpdateCheck(res));
+        });
     }
 
     /// Invalidate metadata cache and reload the current view from Spotify.
@@ -2210,6 +2248,8 @@ impl App {
                 | Msg::AudioReady(_)
                 | Msg::Lyrics(_, _)
                 | Msg::ResolveError(_, _)
+                | Msg::UpdateCheck(_)
+                | Msg::UpdateInstalled(_)
         ) {
             self.status_error = false;
         }
@@ -2487,6 +2527,36 @@ impl App {
                 self.status = err;
                 self.status_error = true;
             }
+            Msg::UpdateCheck(res) => {
+                self.loading = false;
+                match res {
+                    Ok(Some(info)) => {
+                        self.status = format!("Update available: {} — press U to install", info.label);
+                        self.update_available = Some(info);
+                    }
+                    Ok(None) => self.status = "Up to date".into(),
+                    Err(err) => {
+                        log::warn!("update check failed: {err}");
+                        self.status = format!("Update check failed: {err}");
+                        self.status_error = true;
+                    }
+                }
+            }
+            Msg::UpdateInstalled(res) => {
+                self.loading = false;
+                match res {
+                    Ok(msg) => {
+                        log::info!("{msg}");
+                        self.status = msg;
+                        self.update_available = None;
+                    }
+                    Err(err) => {
+                        log::warn!("update install failed: {err}");
+                        self.status = format!("Update failed: {err}");
+                        self.status_error = true;
+                    }
+                }
+            }
             Msg::OpError(err) => {
                 log::warn!("operation failed: {err}");
                 self.loading = false;
@@ -2618,6 +2688,9 @@ impl App {
             settings_ui::SettingsTab::Integrations if idx == 1 => {
                 let field = TextField::DiscordClientId;
                 self.settings.text_edit = Some((field, field.get(&self.cfg)));
+            }
+            settings_ui::SettingsTab::Integrations if idx == 3 => {
+                self.check_or_install_update(tx.clone());
             }
             _ => {
                 self.settings_change(1, tx);
@@ -3045,6 +3118,7 @@ impl App {
             Some(Action::RemoveFromPlaylist) => self.remove_track(tx),
             Some(Action::ContextMenu) => self.open_menu(),
             Some(Action::RefreshMeta) => self.refresh_metadata(tx),
+            Some(Action::CheckUpdates) => self.check_or_install_update(tx),
             Some(Action::LyricsEarlier) => {
                 self.cfg.lyrics.offset_ms -= 100;
                 self.save_cfg();

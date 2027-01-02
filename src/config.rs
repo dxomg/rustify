@@ -398,6 +398,7 @@ pub struct KeyBindings {
     pub lyrics_offset_earlier: String,
     pub lyrics_offset_later: String,
     pub lyrics_offset_reset: String,
+    pub check_updates: String,
 }
 
 impl Default for KeyBindings {
@@ -441,6 +442,7 @@ impl Default for KeyBindings {
             lyrics_offset_earlier: ",".into(),
             lyrics_offset_later: ".".into(),
             lyrics_offset_reset: "0".into(),
+            check_updates: "U".into(),
         }
     }
 }
@@ -485,6 +487,7 @@ pub enum Action {
     LyricsEarlier,
     LyricsLater,
     LyricsReset,
+    CheckUpdates,
 }
 
 impl Action {
@@ -527,6 +530,7 @@ impl Action {
         Action::LyricsEarlier,
         Action::LyricsLater,
         Action::LyricsReset,
+        Action::CheckUpdates,
     ];
 
     pub fn label(self) -> &'static str {
@@ -569,6 +573,7 @@ impl Action {
             Self::LyricsEarlier => "lyrics -100ms",
             Self::LyricsLater => "lyrics +100ms",
             Self::LyricsReset => "lyrics offset reset",
+            Self::CheckUpdates => "check / install update",
         }
     }
 
@@ -615,6 +620,7 @@ impl KeyBindings {
             Action::LyricsEarlier => &self.lyrics_offset_earlier,
             Action::LyricsLater => &self.lyrics_offset_later,
             Action::LyricsReset => &self.lyrics_offset_reset,
+            Action::CheckUpdates => &self.check_updates,
         }
     }
 
@@ -658,6 +664,7 @@ impl KeyBindings {
             Action::LyricsEarlier => self.lyrics_offset_earlier = value,
             Action::LyricsLater => self.lyrics_offset_later = value,
             Action::LyricsReset => self.lyrics_offset_reset = value,
+            Action::CheckUpdates => self.check_updates = value,
         }
     }
 
@@ -784,6 +791,36 @@ pub struct Config {
     pub cache: CacheSettings,
     /// Discord Rich Presence settings.
     pub rich_presence: RichPresenceSettings,
+    /// Update channel: `off`, `release` (GitHub Releases), or `nightly` (Actions).
+    pub update_channel: UpdateChannel,
+}
+
+/// Which update feed to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    Off,
+    #[default]
+    Release,
+    Nightly,
+}
+
+impl UpdateChannel {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Release,
+            Self::Release => Self::Nightly,
+            Self::Nightly => Self::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Release => "release",
+            Self::Nightly => "nightly",
+        }
+    }
 }
 
 impl Default for Config {
@@ -809,6 +846,7 @@ impl Default for Config {
             ui: UiSettings::default(),
             cache: CacheSettings::default(),
             rich_presence: RichPresenceSettings::default(),
+            update_channel: UpdateChannel::default(),
         }
     }
 }

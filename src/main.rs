@@ -17,6 +17,7 @@ mod sources;
 mod spotify;
 mod theme;
 mod tui;
+mod updater;
 mod visualizer;
 #[cfg(target_os = "windows")]
 mod windows_media;

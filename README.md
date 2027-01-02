@@ -147,6 +147,7 @@ or artist. Hide the entire view and its nav/chip entries with
 | `I` / `X` | Add selected track to a playlist / remove track from current playlist or Liked Songs |
 | `m` | Context menu for the selected track or playlist |
 | `F` | Invalidate metadata cache and refresh the current view |
+| `U` | Check for an update, or download/verify/install a discovered update |
 | Media keys | Play/Pause, Next, Previous, Stop, Volume Up/Down (global hotkeys on Windows; MPRIS2 on Linux) |
 | `S` | Open the settings menu |
 | `?` | Toggle help overlay |
@@ -384,6 +385,26 @@ defaults. Example:
   disable) with least-recently-used eviction of both finished and partial files.
   Change it in **Settings → Cache → Song cache limit** (e.g. `512MB`, `1.5GB`,
   `2GB`, or `0`).
+
+## Updates
+
+Rustify supports two update channels, selectable in **Settings → Integrations →
+update channel** (`off`, `release`, `nightly`; default `release`):
+
+- **Release (stable)**: checks the latest GitHub Release of `dxomg/rustify` for a
+  newer version tag. Every release publishes `SHA256SUMS.txt`; the updater
+  downloads the archive and **verifies its SHA256** against that file before
+  installing. An archive with a missing or mismatched checksum is rejected.
+- **Nightly**: checks the latest successful GitHub Actions `Build` run on `main`
+  and downloads the artifact for your platform. Each CI artifact includes a
+  `.sha256` file generated in the workflow; the updater verifies the inner
+  archive against it before installing. Nightly run IDs are remembered in
+  `<config>/update_state.json` so the same build isn't offered twice.
+
+Updates are checked in the background on startup and on demand (`U` or Settings
+→ Integrations → check / install update). The new binary is staged next to the
+running executable; on Windows a detached helper swaps it in after exit and
+relaunches rustify, so restart the app to run the new version.
 
 ## Diagnostics
 

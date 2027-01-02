@@ -63,6 +63,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/rustify" dist/
           cp README.md LICENSE dist/
           tar -czf "rustify-${{ matrix.target }}.tar.gz" -C dist .
+          sha256sum "rustify-${{ matrix.target }}.tar.gz" > "rustify-${{ matrix.target }}.sha256"
 
       - name: Package Windows archive
         if: runner.os == 'Windows'
@@ -72,12 +73,16 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/rustify.exe" dist/
           Copy-Item README.md, LICENSE dist/
           Compress-Archive -Path dist/* -DestinationPath "rustify-${{ matrix.target }}.zip"
+          $hash = (Get-FileHash "rustify-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  rustify-${{ matrix.target }}.zip" | Out-File -FilePath "rustify-${{ matrix.target }}.sha256" -Encoding ascii -NoNewline
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: rustify-${{ matrix.target }}
-          path: rustify-${{ matrix.target }}.${{ matrix.archive }}
+          path: |
+            rustify-${{ matrix.target }}.${{ matrix.archive }}
+            rustify-${{ matrix.target }}.sha256
           if-no-files-found: error
 
   release:
@@ -94,8 +99,17 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Build SHA256SUMS.txt
+        shell: bash
+        run: |
+          cat artifacts/*.sha256 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/*
+          files: |
+            artifacts/*.zip
+            artifacts/*.tar.gz
+            SHA256SUMS.txt
           generate_release_notes: true

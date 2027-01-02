@@ -275,6 +275,12 @@ fn row(cfg: &Config, tab: SettingsTab, idx: usize) -> Option<(String, String, Op
                     .unwrap_or_else(|| "(built-in Spotify-style)".into()),
                 Some(TextField::DiscordClientId),
             ),
+            2 => (
+                "update channel".into(),
+                cfg.update_channel.as_str().into(),
+                None,
+            ),
+            3 => ("check / install update".into(), "(Enter)".into(), None),
             _ => return None,
         },
         SettingsTab::Keys => {
@@ -408,8 +414,10 @@ pub fn cycle(cfg: &mut Config, tab: SettingsTab, idx: usize, dir: i32) -> Option
             _ => field,
         },
         SettingsTab::Integrations => {
-            if idx == 0 {
-                cfg.rich_presence.enabled = !cfg.rich_presence.enabled;
+            match idx {
+                0 => cfg.rich_presence.enabled = !cfg.rich_presence.enabled,
+                2 => cfg.update_channel = cfg.update_channel.next(),
+                _ => {}
             }
             None
         }
