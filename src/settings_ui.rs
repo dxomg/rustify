@@ -474,13 +474,60 @@ fn prev_case(c: LyricsCase) -> LyricsCase {
     }
 }
 
-pub fn draw(f: &mut Frame, cfg: &Config, state: &SettingsState, colors: &ThemeColors) {
-    let area = f.area();
-    f.render_widget(Clear, area);
-    let chunks = Layout::default()
+/// Settings popup uses this vertical layout; shared with mouse hit-testing.
+pub fn layout_chunks(area: ratatui::layout::Rect) -> Vec<ratatui::layout::Rect> {
+    Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(5), Constraint::Length(2)])
-        .split(area);
+        .split(area)
+        .to_vec()
+}
+
+/// Return the tab clicked in the tab strip (row 0 of the settings popup).
+pub fn tab_at(tab_area: ratatui::layout::Rect, col: u16) -> Option<SettingsTab> {
+    let inner = Block::default().borders(Borders::ALL).inner(tab_area);
+    if col < inner.x || col >= inner.x + inner.width {
+        return None;
+    }
+    let mut x = inner.x;
+    for tab in SettingsTab::ALL {
+        let w = tab.title().chars().count() as u16 + 2;
+        if col < x + w {
+            return Some(*tab);
+        }
+        x += w;
+    }
+    None
+}
+
+/// Return the settings row index clicked in the list area.
+pub fn row_at(
+    list_area: ratatui::layout::Rect,
+    selected: usize,
+    count: usize,
+    row: u16,
+) -> Option<usize> {
+    let inner = Block::default().borders(Borders::ALL).inner(list_area);
+    if row < inner.y || row >= inner.y + inner.height {
+        return None;
+    }
+    let visible = inner.height.max(1) as usize;
+    let start = selected.saturating_sub(visible.saturating_sub(1) / 2);
+    let idx = start + (row - inner.y) as usize;
+    (idx < count).then_some(idx)
+}
+
+pub fn draw(
+    f: &mut Frame,
+    cfg: &Config,
+    state: &SettingsState,
+    colors: &ThemeColors,
+    status: &str,
+    status_error: bool,
+) {
+    let area = f.area();
+    f.render_widget(Clear, area);
+    let chunks = layout_chunks(area);
 
     let mut tabs = Vec::new();
     for tab in SettingsTab::ALL {
@@ -537,11 +584,14 @@ pub fn draw(f: &mut Frame, cfg: &Config, state: &SettingsState, colors: &ThemeCo
         format!(" Press a new key for “{}” (Esc to cancel) ", action.label())
     } else if let Some((field, value)) = &state.text_edit {
         format!(" {}: {value}█  (Enter to apply, Esc to cancel) ", field.label())
+    } else if !status.is_empty() {
+        format!(" {status}   |   ←/→ change   Tab next section   Esc close ")
     } else {
         " ←/→ or +/- change   Enter edit   Tab next section   Esc close   saved automatically ".into()
     };
+    let footer_color = if status_error { colors.error } else { colors.info };
     f.render_widget(
-        Paragraph::new(Line::from(Span::styled(footer, Style::default().fg(colors.info)))),
+        Paragraph::new(Line::from(Span::styled(footer, Style::default().fg(footer_color)))),
         chunks[2],
     );
 }
@@ -584,6 +634,19 @@ mod tests {
         assert_eq!(cfg.audio_quality, AudioQuality::Best);
         assert_eq!(cycle(&mut cfg, SettingsTab::Ui, 0, 1), None);
         assert_eq!(cfg.ui.layout_split, 73);
+    }
+
+    #[test]
+    fn mouse_hit_testing_maps_tabs_and_rows() {
+        use ratatui::layout::Rect;
+        let tab_area = Rect::new(0, 0, 100, 3);
+        assert_eq!(tab_at(tab_area, 2), Some(SettingsTab::Theme));
+        assert_eq!(tab_at(tab_area, 90), None);
+        let list_area = Rect::new(0, 3, 100, 10);
+        assert_eq!(row_at(list_area, 0, 4, 4), Some(0));
+        assert_eq!(row_at(list_area, 0, 4, 5), Some(1));
+        assert_eq!(row_at(list_area, 0, 4, 7), Some(3));
+        assert_eq!(row_at(list_area, 0, 4, 8), None);
     }
 
     #[test]

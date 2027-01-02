@@ -1891,9 +1891,27 @@ impl App {
             return;
         }
         if self.show_settings {
-            if let MouseEventKind::ScrollUp | MouseEventKind::ScrollDown = me.kind {
-                let delta = if me.kind == MouseEventKind::ScrollUp { -1 } else { 1 };
-                self.settings_move(delta);
+            match me.kind {
+                MouseEventKind::ScrollUp => self.settings_move(-1),
+                MouseEventKind::ScrollDown => self.settings_move(1),
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let chunks = settings_ui::layout_chunks(self.rects.screen);
+                    if chunks.len() >= 2 {
+                        if let Some(tab) = settings_ui::tab_at(chunks[0], me.column) {
+                            self.settings.tab = tab;
+                            self.settings.selected = 0;
+                        } else if let Some(idx) = settings_ui::row_at(
+                            chunks[1],
+                            self.settings.selected,
+                            self.settings.tab.rows(),
+                            me.row,
+                        ) {
+                            self.settings.selected = idx;
+                            self.settings_enter(&tx);
+                        }
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -3231,7 +3249,14 @@ fn draw(f: &mut Frame, app: &mut App) {
     if let Some(overlay) = app.overlay.clone() {
         draw_overlay(f, app, &overlay);
     } else if app.show_settings {
-        settings_ui::draw(f, &app.cfg, &app.settings, &colors);
+        settings_ui::draw(
+            f,
+            &app.cfg,
+            &app.settings,
+            &colors,
+            &app.status,
+            app.status_error,
+        );
     } else if app.show_lyrics {
         draw_lyrics(f, app);
     } else if app.show_help {
