@@ -2647,7 +2647,7 @@ impl App {
         let tab = self.settings.tab;
         let idx = self.settings.selected;
         match tab {
-            settings_ui::SettingsTab::Updates => {}
+            settings_ui::SettingsTab::Updates | settings_ui::SettingsTab::Credits => {}
             settings_ui::SettingsTab::Keys => {
                 if let Some(action) = Action::ALL.get(idx).copied() {
                     self.settings.rebind = Some(action);

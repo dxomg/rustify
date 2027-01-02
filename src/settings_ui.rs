@@ -21,6 +21,7 @@ pub enum SettingsTab {
     Cache,
     Integrations,
     Updates,
+    Credits,
     Keys,
 }
 
@@ -33,6 +34,7 @@ impl SettingsTab {
         SettingsTab::Cache,
         SettingsTab::Integrations,
         SettingsTab::Updates,
+        SettingsTab::Credits,
         SettingsTab::Keys,
     ];
 
@@ -45,6 +47,7 @@ impl SettingsTab {
             Self::Cache => "Cache",
             Self::Integrations => "Integrations",
             Self::Updates => "Updates",
+            Self::Credits => "Credits",
             Self::Keys => "Keys",
         }
     }
@@ -163,6 +166,7 @@ impl SettingsTab {
             Self::Cache => 4,
             Self::Integrations => 2,
             Self::Updates => 4,
+            Self::Credits => 4,
             Self::Keys => Action::ALL.len(),
         }
     }
@@ -286,6 +290,17 @@ fn row(cfg: &Config, tab: SettingsTab, idx: usize) -> Option<(String, String, Op
             1 => ("auto-check on startup".into(), on_off(cfg.auto_check_updates), None),
             2 => ("check / install update".into(), "(Enter)".into(), None),
             3 => ("current version".into(), env!("CARGO_PKG_VERSION").into(), None),
+            _ => return None,
+        },
+        SettingsTab::Credits => match idx {
+            0 => ("creator".into(), "dxomg".into(), None),
+            1 => (
+                "repository".into(),
+                "https://github.com/dxomg/rustify".into(),
+                None,
+            ),
+            2 => ("license".into(), "MIT".into(), None),
+            3 => ("version".into(), env!("CARGO_PKG_VERSION").into(), None),
             _ => return None,
         },
         SettingsTab::Keys => {
@@ -432,7 +447,7 @@ pub fn cycle(cfg: &mut Config, tab: SettingsTab, idx: usize, dir: i32) -> Option
             }
             None
         }
-        SettingsTab::Keys => None,
+        SettingsTab::Credits | SettingsTab::Keys => None,
     }
 }
 
@@ -569,6 +584,16 @@ mod tests {
         assert_eq!(cfg.audio_quality, AudioQuality::Best);
         assert_eq!(cycle(&mut cfg, SettingsTab::Ui, 0, 1), None);
         assert_eq!(cfg.ui.layout_split, 73);
+    }
+
+    #[test]
+    fn credits_shows_creator_and_repo() {
+        let cfg = Config::default();
+        assert_eq!(row(&cfg, SettingsTab::Credits, 0).map(|(l, v, _)| (l, v)), Some(("creator".into(), "dxomg".into())));
+        assert_eq!(
+            row(&cfg, SettingsTab::Credits, 1).map(|(l, v, _)| (l, v)),
+            Some(("repository".into(), "https://github.com/dxomg/rustify".into()))
+        );
     }
 
     #[test]
