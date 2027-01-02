@@ -499,7 +499,7 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
             crate::http_stream::preconnect(&host);
         }
     });
-    if app.cfg.update_channel != crate::config::UpdateChannel::Off {
+    if app.cfg.auto_check_updates && app.cfg.update_channel != crate::config::UpdateChannel::Off {
         let boot_tx = tx.clone();
         let channel = app.cfg.update_channel;
         tokio::spawn(async move {
@@ -2647,6 +2647,7 @@ impl App {
         let tab = self.settings.tab;
         let idx = self.settings.selected;
         match tab {
+            settings_ui::SettingsTab::Updates => {}
             settings_ui::SettingsTab::Keys => {
                 if let Some(action) = Action::ALL.get(idx).copied() {
                     self.settings.rebind = Some(action);
@@ -2689,7 +2690,7 @@ impl App {
                 let field = TextField::DiscordClientId;
                 self.settings.text_edit = Some((field, field.get(&self.cfg)));
             }
-            settings_ui::SettingsTab::Integrations if idx == 3 => {
+            settings_ui::SettingsTab::Updates if idx == 2 => {
                 self.check_or_install_update(tx.clone());
             }
             _ => {

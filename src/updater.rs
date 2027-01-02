@@ -1,5 +1,6 @@
-//! Two-channel updater: stable GitHub Releases (with SHA256SUMS verification)
-//! and nightly GitHub Actions artifacts (with CI-generated .sha256 verification).
+//! Two-channel updater: stable GitHub Releases and nightly CI prereleases.
+//! Both channels verify the downloaded archive's SHA256 against `SHA256SUMS.txt`
+//! published with the release before installing anything.
 
 use std::{fs, io::Read, path::Path, time::Duration};
 
@@ -23,25 +24,16 @@ pub fn archive_name() -> Option<&'static str> {
     }
 }
 
-/// Name of the GitHub Actions artifact containing this platform's archive.
-pub fn artifact_name() -> Option<&'static str> {
-    archive_name().map(|name| name.trim_end_matches(".zip").trim_end_matches(".tar.gz"))
-}
-
 /// A discovered update ready to download, verify, and install.
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
     pub channel: UpdateChannel,
     pub label: String,
-    /// URL of the release asset or the Actions artifact zip.
     pub download_url: String,
-    /// Release channel: SHA256 from `SHA256SUMS.txt`; nightly: `None`
-    /// (checksum is read from the `.sha256` file inside the artifact zip).
-    pub sha256: Option<String>,
-    /// Inner build archive name (release asset or file inside artifact zip).
+    /// SHA256 from `SHA256SUMS.txt` in the release.
+    pub sha256: String,
+    /// Inner build archive name.
     pub inner_archive: String,
-    /// Nightly run id to remember after installing.
-    pub nightly_run_id: Option<u64>,
 }
 
 fn api_client() -> reqwest::Client {
@@ -52,18 +44,26 @@ fn api_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-async fn get_json(url: &str) -> Result<serde_json::Value, String> {
+async fn get_json_opt(url: &str) -> Result<Option<serde_json::Value>, String> {
     let res = api_client()
         .get(url)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
         .map_err(|e| format!("GitHub request failed: {e}"))?;
+    if res.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     if !res.status().is_success() {
-        return Err(format!("GitHub API returned HTTP {}", res.status()));
+        return Err(format!(
+            "GitHub API returned HTTP {} for {}",
+            res.status(),
+            url.trim_start_matches(API)
+        ));
     }
     res.json()
         .await
+        .map(Some)
         .map_err(|e| format!("invalid GitHub response: {e}"))
 }
 
@@ -75,7 +75,11 @@ async fn get_bytes(url: &str) -> Result<Vec<u8>, String> {
         .await
         .map_err(|e| format!("download failed: {e}"))?;
     if !res.status().is_success() {
-        return Err(format!("download returned HTTP {}", res.status()));
+        return Err(format!(
+            "download returned HTTP {} for {}",
+            res.status(),
+            url.trim_start_matches("https://github.com")
+        ));
     }
     res.bytes()
         .await
@@ -87,17 +91,18 @@ fn state_path() -> Option<std::path::PathBuf> {
     Config::dir().ok().map(|d| d.join("update_state.json"))
 }
 
-fn last_nightly_id() -> Option<u64> {
+fn last_nightly_hash() -> Option<String> {
     let json = fs::read_to_string(state_path()?).ok()?;
     serde_json::from_str::<serde_json::Value>(&json)
         .ok()?
-        .get("nightly_run_id")?
-        .as_u64()
+        .get("nightly_sha256")?
+        .as_str()
+        .map(str::to_string)
 }
 
-fn remember_nightly_id(id: u64) {
+fn remember_nightly_hash(hash: &str) {
     if let Some(path) = state_path() {
-        let _ = fs::write(&path, serde_json::json!({ "nightly_run_id": id }).to_string());
+        let _ = fs::write(path, serde_json::json!({ "nightly_sha256": hash }).to_string());
     }
 }
 
@@ -120,7 +125,7 @@ pub fn version_newer(candidate: &str, current: &str) -> bool {
     parse(candidate) > parse(current)
 }
 
-/// Parse `<sha256>  <filename>` lines (SHA256SUMS.txt or CI `.sha256` file).
+/// Parse `<sha256>  <filename>` lines (SHA256SUMS.txt).
 pub fn checksum_for(content: &str, filename: &str) -> Option<String> {
     content.lines().find_map(|line| {
         let mut parts = line.split_whitespace();
@@ -149,21 +154,49 @@ pub async fn check(channel: UpdateChannel) -> Result<Option<UpdateInfo>, String>
         return Err("automatic updates are not supported on this platform".into());
     };
     match channel {
-        UpdateChannel::Release => check_release(asset).await,
-        UpdateChannel::Nightly => check_nightly(asset).await,
+        UpdateChannel::Release => {
+            let Some(rel) = get_json_opt(&format!("{API}/repos/{REPO}/releases/latest")).await?
+            else {
+                return Ok(None); // no stable releases published yet
+            };
+            let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
+            if !version_newer(tag, CURRENT_VERSION) {
+                return Ok(None);
+            }
+            release_info(&rel, asset, channel, tag.to_string(), false).await
+        }
+        UpdateChannel::Nightly => {
+            // CI publishes a rolling `nightly` prerelease on every push to main
+            // (Actions artifact downloads themselves require auth, releases don't).
+            let Some(rel) = get_json_opt(&format!("{API}/repos/{REPO}/releases/tags/nightly"))
+                .await?
+            else {
+                return Ok(None);
+            };
+            let published = rel
+                .get("published_at")
+                .and_then(|v| v.as_str())
+                .unwrap_or("nightly");
+            release_info(
+                &rel,
+                asset,
+                channel,
+                format!("nightly ({published})"),
+                true,
+            )
+            .await
+        }
         UpdateChannel::Off => Ok(None),
     }
 }
 
-async fn check_release(asset: &str) -> Result<Option<UpdateInfo>, String> {
-    let rel = get_json(&format!("{API}/repos/{REPO}/releases/latest")).await?;
-    let tag = rel
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if !version_newer(tag, CURRENT_VERSION) {
-        return Ok(None);
-    }
+async fn release_info(
+    rel: &serde_json::Value,
+    asset: &str,
+    channel: UpdateChannel,
+    label: String,
+    dedup_by_hash: bool,
+) -> Result<Option<UpdateInfo>, String> {
     let assets = rel
         .get("assets")
         .and_then(|v| v.as_array())
@@ -173,118 +206,43 @@ async fn check_release(asset: &str) -> Result<Option<UpdateInfo>, String> {
         .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(asset))
         .and_then(|a| a.get("browser_download_url"))
         .and_then(|u| u.as_str())
-        .ok_or_else(|| format!("release {tag} has no {asset}"))?;
-    // SHA256 verification is required for releases.
+        .ok_or_else(|| format!("{label} has no {asset}"))?;
+    // SHA256 verification is mandatory for both channels.
     let sums_url = assets
         .iter()
         .find(|a| a.get("name").and_then(|n| n.as_str()) == Some("SHA256SUMS.txt"))
         .and_then(|a| a.get("browser_download_url"))
         .and_then(|u| u.as_str())
-        .ok_or_else(|| format!("release {tag} is missing SHA256SUMS.txt"))?;
+        .ok_or_else(|| format!("{label} is missing SHA256SUMS.txt"))?;
     let sums = get_bytes(sums_url).await?;
-    let sums_text = String::from_utf8_lossy(&sums);
-    let sha256 = checksum_for(&sums_text, asset)
+    let sha256 = checksum_for(&String::from_utf8_lossy(&sums), asset)
         .ok_or_else(|| format!("SHA256SUMS.txt has no checksum for {asset}"))?;
-    Ok(Some(UpdateInfo {
-        channel: UpdateChannel::Release,
-        label: tag.to_string(),
-        download_url: url.to_string(),
-        sha256: Some(sha256),
-        inner_archive: asset.to_string(),
-        nightly_run_id: None,
-    }))
-}
-
-async fn check_nightly(asset: &str) -> Result<Option<UpdateInfo>, String> {
-    let runs = get_json(&format!(
-        "{API}/repos/{REPO}/actions/runs?branch=main&status=success&per_page=1"
-    ))
-    .await?;
-    let run = runs
-        .pointer("/workflow_runs/0")
-        .ok_or("no successful nightly build found")?;
-    let run_id = run.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-    if run_id == 0 || Some(run_id) == last_nightly_id() {
+    if dedup_by_hash && last_nightly_hash().as_deref() == Some(sha256.as_str()) {
         return Ok(None);
     }
-    let artifact = artifact_name().ok_or("unknown platform artifact")?;
-    let list = get_json(&format!("{API}/repos/{REPO}/actions/runs/{run_id}/artifacts")).await?;
-    let found = list
-        .get("artifacts")
-        .and_then(|v| v.as_array())
-        .into_iter()
-        .flatten()
-        .find(|a| {
-            a.get("name").and_then(|n| n.as_str()) == Some(artifact)
-                && a.get("expired").and_then(|e| e.as_bool()) != Some(true)
-        })
-        .ok_or_else(|| format!("nightly #{run_id} has no {artifact} artifact"))?;
-    let url = found
-        .get("archive_download_url")
-        .and_then(|u| u.as_str())
-        .ok_or("artifact has no download URL")?;
-    let number = run.get("run_number").and_then(|v| v.as_u64()).unwrap_or(run_id);
-    let sha = run
-        .get("head_sha")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .chars()
-        .take(7)
-        .collect::<String>();
     Ok(Some(UpdateInfo {
-        channel: UpdateChannel::Nightly,
-        label: format!("nightly #{number} ({sha})"),
+        channel,
+        label,
         download_url: url.to_string(),
-        sha256: None,
+        sha256,
         inner_archive: asset.to_string(),
-        nightly_run_id: Some(run_id),
     }))
 }
 
-/// Download the update, verify its SHA256 (against SHA256SUMS.txt for releases
-/// or the CI-generated `.sha256` inside the artifact for nightly), and install.
+/// Download the update, verify its SHA256 against SHA256SUMS.txt, and install.
 pub async fn download_and_install(info: &UpdateInfo) -> Result<String, String> {
     let bytes = get_bytes(&info.download_url).await?;
-    let archive_bytes = if let Some(expected) = &info.sha256 {
-        let actual = sha256_hex(&bytes);
-        if !actual.eq_ignore_ascii_case(expected) {
-            return Err(format!(
-                "SHA256 mismatch: expected {expected}, got {actual} — update rejected"
-            ));
-        }
-        bytes
-    } else {
-        // Nightly: GitHub wraps artifact contents in a zip with `<archive>` and
-        // `<archive>.sha256` generated by CI.
-        let mut wrapper = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-            .map_err(|e| format!("invalid nightly artifact zip: {e}"))?;
-        let checksum_name = format!("{}.sha256", info.inner_archive);
-        let mut sums = String::new();
-        wrapper
-            .by_name(&checksum_name)
-            .map_err(|_| format!("nightly artifact missing {checksum_name}"))?
-            .read_to_string(&mut sums)
-            .map_err(|e| format!("cannot read {checksum_name}: {e}"))?;
-        let expected = checksum_for(&sums, &info.inner_archive)
-            .ok_or_else(|| format!("{checksum_name} has no checksum for {}", info.inner_archive))?;
-        let mut inner = Vec::new();
-        wrapper
-            .by_name(&info.inner_archive)
-            .map_err(|_| format!("nightly artifact missing {}", info.inner_archive))?
-            .read_to_end(&mut inner)
-            .map_err(|e| format!("cannot read {}: {e}", info.inner_archive))?;
-        let actual = sha256_hex(&inner);
-        if !actual.eq_ignore_ascii_case(&expected) {
-            return Err(format!(
-                "SHA256 mismatch: expected {expected}, got {actual} — update rejected"
-            ));
-        }
-        inner
-    };
-    let binary = extract_binary(&archive_bytes, &info.inner_archive)?;
+    let actual = sha256_hex(&bytes);
+    if !actual.eq_ignore_ascii_case(&info.sha256) {
+        return Err(format!(
+            "SHA256 mismatch: expected {}, got {actual} — update rejected",
+            info.sha256
+        ));
+    }
+    let binary = extract_binary(&bytes, &info.inner_archive)?;
     install_binary(&binary)?;
-    if let Some(id) = info.nightly_run_id {
-        remember_nightly_id(id);
+    if info.channel == UpdateChannel::Nightly {
+        remember_nightly_hash(&info.sha256);
     }
     Ok(format!("Installed {} — restart rustify to run it", info.label))
 }
@@ -342,9 +300,6 @@ pub fn extract_binary(archive: &[u8], name: &str) -> Result<Vec<u8>, String> {
 /// Stage the new binary next to the running executable and swap it in safely.
 fn install_binary(binary: &[u8]) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate executable: {e}"))?;
-    let dir = exe
-        .parent()
-        .ok_or("cannot locate executable directory")?;
     let staged = exe.with_extension(if cfg!(windows) { "exe.new" } else { "new" });
     fs::write(&staged, binary).map_err(|e| format!("cannot stage update: {e}"))?;
 

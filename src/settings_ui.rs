@@ -20,6 +20,7 @@ pub enum SettingsTab {
     Ui,
     Cache,
     Integrations,
+    Updates,
     Keys,
 }
 
@@ -31,6 +32,7 @@ impl SettingsTab {
         SettingsTab::Ui,
         SettingsTab::Cache,
         SettingsTab::Integrations,
+        SettingsTab::Updates,
         SettingsTab::Keys,
     ];
 
@@ -42,6 +44,7 @@ impl SettingsTab {
             Self::Ui => "UI",
             Self::Cache => "Cache",
             Self::Integrations => "Integrations",
+            Self::Updates => "Updates",
             Self::Keys => "Keys",
         }
     }
@@ -159,6 +162,7 @@ impl SettingsTab {
             Self::Ui => 5,
             Self::Cache => 4,
             Self::Integrations => 2,
+            Self::Updates => 4,
             Self::Keys => Action::ALL.len(),
         }
     }
@@ -275,12 +279,13 @@ fn row(cfg: &Config, tab: SettingsTab, idx: usize) -> Option<(String, String, Op
                     .unwrap_or_else(|| "(built-in Spotify-style)".into()),
                 Some(TextField::DiscordClientId),
             ),
-            2 => (
-                "update channel".into(),
-                cfg.update_channel.as_str().into(),
-                None,
-            ),
-            3 => ("check / install update".into(), "(Enter)".into(), None),
+            _ => return None,
+        },
+        SettingsTab::Updates => match idx {
+            0 => ("update channel".into(), cfg.update_channel.as_str().into(), None),
+            1 => ("auto-check on startup".into(), on_off(cfg.auto_check_updates), None),
+            2 => ("check / install update".into(), "(Enter)".into(), None),
+            3 => ("current version".into(), env!("CARGO_PKG_VERSION").into(), None),
             _ => return None,
         },
         SettingsTab::Keys => {
@@ -414,9 +419,15 @@ pub fn cycle(cfg: &mut Config, tab: SettingsTab, idx: usize, dir: i32) -> Option
             _ => field,
         },
         SettingsTab::Integrations => {
+            if idx == 0 {
+                cfg.rich_presence.enabled = !cfg.rich_presence.enabled;
+            }
+            None
+        }
+        SettingsTab::Updates => {
             match idx {
-                0 => cfg.rich_presence.enabled = !cfg.rich_presence.enabled,
-                2 => cfg.update_channel = cfg.update_channel.next(),
+                0 => cfg.update_channel = cfg.update_channel.next(),
+                1 => cfg.auto_check_updates = !cfg.auto_check_updates,
                 _ => {}
             }
             None

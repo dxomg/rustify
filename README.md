@@ -388,23 +388,24 @@ defaults. Example:
 
 ## Updates
 
-Rustify supports two update channels, selectable in **Settings → Integrations →
-update channel** (`off`, `release`, `nightly`; default `release`):
+Rustify supports two update channels, selectable in **Settings → Updates**
+(`off`, `release`, `nightly`; default `nightly`), with an `auto-check on
+startup` toggle and a `check / install update` action:
 
-- **Release (stable)**: checks the latest GitHub Release of `dxomg/rustify` for a
-  newer version tag. Every release publishes `SHA256SUMS.txt`; the updater
-  downloads the archive and **verifies its SHA256** against that file before
-  installing. An archive with a missing or mismatched checksum is rejected.
-- **Nightly**: checks the latest successful GitHub Actions `Build` run on `main`
-  and downloads the artifact for your platform. Each CI artifact includes a
-  `.sha256` file generated in the workflow; the updater verifies the inner
-  archive against it before installing. Nightly run IDs are remembered in
-  `<config>/update_state.json` so the same build isn't offered twice.
+- **Nightly**: GitHub Actions publishes a rolling `nightly` prerelease on every
+  push to `main`, with platform archives and `SHA256SUMS.txt`. The updater
+  checks `/releases/tags/nightly` and verifies the archive's SHA256 against
+  `SHA256SUMS.txt` before installing. Installed nightly hashes are remembered
+  in `<config>/update_state.json` so the same build isn't offered twice.
+- **Release (stable)**: checks `/releases/latest` for a newer version tag;
+  proper `v*` releases also publish `SHA256SUMS.txt` and are verified the same
+  way. If no stable release has been tagged yet, this channel simply reports no
+  update (no error).
 
-Updates are checked in the background on startup and on demand (`U` or Settings
-→ Integrations → check / install update). The new binary is staged next to the
-running executable; on Windows a detached helper swaps it in after exit and
-relaunches rustify, so restart the app to run the new version.
+Updates are checked in the background on startup (when enabled) and on demand
+(`U` or Settings → Updates → check / install update). The new binary is staged
+next to the running executable; on Windows a detached helper swaps it in after
+exit and relaunches rustify, so restart the app to run the new version.
 
 ## Diagnostics
 

@@ -796,6 +796,8 @@ pub struct Config {
     pub rich_presence: RichPresenceSettings,
     /// Update channel: `off`, `release` (GitHub Releases), or `nightly` (Actions).
     pub update_channel: UpdateChannel,
+    /// Check for updates in the background on startup.
+    pub auto_check_updates: bool,
 }
 
 /// Which update feed to use.
@@ -803,8 +805,8 @@ pub struct Config {
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
     Off,
-    #[default]
     Release,
+    #[default]
     Nightly,
 }
 
@@ -850,6 +852,7 @@ impl Default for Config {
             cache: CacheSettings::default(),
             rich_presence: RichPresenceSettings::default(),
             update_channel: UpdateChannel::default(),
+            auto_check_updates: true,
         }
     }
 }
