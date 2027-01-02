@@ -127,16 +127,30 @@ pub fn version_newer(candidate: &str, current: &str) -> bool {
 
 /// Parse `<sha256>  <filename>` lines (SHA256SUMS.txt).
 pub fn checksum_for(content: &str, filename: &str) -> Option<String> {
-    content.lines().find_map(|line| {
-        let mut parts = line.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?.trim_start_matches('*');
-        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && name == filename {
-            Some(hash.to_ascii_lowercase())
-        } else {
-            None
+    let is_hash = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    // Tolerate CI lines concatenated without a trailing newline by separating
+    // a 64-hex hash that immediately follows a filename.
+    let b = content.as_bytes();
+    let mut normalized = String::with_capacity(content.len() + 1);
+    for (i, &ch) in b.iter().enumerate() {
+        if i > 0
+            && !b[i - 1].is_ascii_whitespace()
+            && i + 64 <= b.len()
+            && (i + 64 == b.len() || b[i + 64].is_ascii_whitespace())
+            && is_hash(&content[i..i + 64])
+        {
+            normalized.push(' ');
         }
-    })
+        normalized.push(ch as char);
+    }
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    for (i, token) in tokens.iter().enumerate() {
+        if is_hash(token) && tokens.get(i + 1).copied().unwrap_or("").trim_start_matches('*') == filename
+        {
+            return Some(token.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -350,6 +364,8 @@ mod tests {
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
         assert!(checksum_for(text, "missing.zip").is_none());
+        let joined = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  a.zipbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  b.tar.gz";
+        assert_eq!(checksum_for(joined, "b.tar.gz").as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
     }
 
     #[test]

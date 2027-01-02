@@ -74,7 +74,7 @@ jobs:
           Copy-Item README.md, LICENSE dist/
           Compress-Archive -Path dist/* -DestinationPath "rustify-${{ matrix.target }}.zip"
           $hash = (Get-FileHash "rustify-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  rustify-${{ matrix.target }}.zip" | Out-File -FilePath "rustify-${{ matrix.target }}.sha256" -Encoding ascii -NoNewline
+          "$hash  rustify-${{ matrix.target }}.zip" | Out-File -FilePath "rustify-${{ matrix.target }}.sha256" -Encoding ascii
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
