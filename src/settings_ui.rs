@@ -289,7 +289,7 @@ fn row(cfg: &Config, tab: SettingsTab, idx: usize) -> Option<(String, String, Op
             0 => ("update channel".into(), cfg.update_channel.as_str().into(), None),
             1 => ("auto-check on startup".into(), on_off(cfg.auto_check_updates), None),
             2 => ("check / install update".into(), "(Enter)".into(), None),
-            3 => ("current version".into(), env!("CARGO_PKG_VERSION").into(), None),
+            3 => ("current version".into(), crate::config::version_with_commit(), None),
             _ => return None,
         },
         SettingsTab::Credits => match idx {
@@ -300,7 +300,7 @@ fn row(cfg: &Config, tab: SettingsTab, idx: usize) -> Option<(String, String, Op
                 None,
             ),
             2 => ("license".into(), "MIT".into(), None),
-            3 => ("version".into(), env!("CARGO_PKG_VERSION").into(), None),
+            3 => ("version".into(), crate::config::version_with_commit(), None),
             _ => return None,
         },
         SettingsTab::Keys => {

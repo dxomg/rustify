@@ -481,7 +481,8 @@ pub async fn run(cfg: Config, spotify: Spotify, http: reqwest::Client) -> TuiRes
         rects: LayoutRects::default(),
     };
     log::info!(
-        "startup: source={} quality={} headroom={}MB cache_limit={}MB",
+        "startup v{}: source={} quality={} headroom={}MB cache_limit={}MB",
+        crate::config::version_with_commit(),
         app.cfg.source,
         app.cfg.audio_quality,
         app.cfg.stream_headroom_mb,
@@ -3210,11 +3211,15 @@ fn draw(f: &mut Frame, app: &mut App) {
         };
         let text = if show_hint {
             format!(
-                " {}   |   {} settings   {} lyrics   {} help",
-                hints, app.cfg.keys.settings, app.cfg.keys.toggle_lyrics, app.cfg.keys.toggle_help
+                " {}   |   {} settings   {} lyrics   {} help   |   v{}",
+                hints,
+                app.cfg.keys.settings,
+                app.cfg.keys.toggle_lyrics,
+                app.cfg.keys.toggle_help,
+                crate::config::version_with_commit()
             )
         } else {
-            format!(" {hints}")
+            format!(" {hints}   |   v{}", crate::config::version_with_commit())
         };
         let status_color = if app.status_error { colors.error } else { colors.info };
         f.render_widget(

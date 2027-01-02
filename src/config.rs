@@ -727,6 +727,16 @@ pub fn parse_key(s: &str) -> Option<KeyCode> {
     }
 }
 
+/// App version including the short git commit it was built from.
+pub fn version_with_commit() -> String {
+    match option_env!("RUSTIFY_GIT_SHA") {
+        Some(sha) if !sha.is_empty() && sha != "unknown" => {
+            format!("{} ({sha})", env!("CARGO_PKG_VERSION"))
+        }
+        _ => env!("CARGO_PKG_VERSION").to_string(),
+    }
+}
+
 pub fn key_name(code: KeyCode) -> String {
     match code {
         KeyCode::Esc => "Esc".into(),
