@@ -58,7 +58,7 @@ pub struct RichPresence {
     tx: mpsc::UnboundedSender<(u64, Option<PresenceState>)>,
     client_id: Arc<Mutex<Option<String>>>,
     enabled: bool,
-    last: Arc<Mutex<Option<(PresenceState, u64)>>>,
+    last: Arc<Mutex<Option<PresenceState>>>,
     seq: Arc<AtomicU64>,
 }
 
@@ -154,31 +154,19 @@ impl RichPresence {
         *self.last.lock().unwrap() = None;
     }
 
-    /// Publish a presence snapshot. Dedups unchanged snapshots while still
-    /// resyncing whenever playback position shifts (pause/resume/seek).
+    /// Publish a presence snapshot. Dedups identical snapshots — no periodic
+    /// keepalive resends, so Discord doesn't re-fetch the cover art mid-song.
+    /// Any song, play/pause, or timestamp change (including short seeks) resyncs.
     pub fn update(&self, state: PresenceState) {
         if !self.enabled {
             return;
         }
-        let now = now_secs();
         {
             let mut last = self.last.lock().unwrap();
-            if let Some((prev, at)) = last.as_ref() {
-                let same_content = prev.title == state.title
-                    && prev.artist == state.artist
-                    && prev.album == state.album
-                    && prev.cover_url == state.cover_url
-                    && prev.playing == state.playing;
-                let timestamps_same =
-                    prev.started_at == state.started_at && prev.ends_at == state.ends_at;
-                // Discord advances its own clock between updates, so skip only
-                // identical snapshots; any timestamp shift (even a 1s seek)
-                // resyncs immediately, with a 30s keepalive for static state.
-                if same_content && timestamps_same && now.saturating_sub(*at) < 30 {
-                    return;
-                }
+            if last.as_ref() == Some(&state) {
+                return;
             }
-            *last = Some((state.clone(), now));
+            *last = Some(state.clone());
         }
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.tx.send((seq, Some(state)));
@@ -250,7 +238,7 @@ fn build_activity(state: &PresenceState) -> serde_json::Value {
     }
     if let Some(url) = &state.cover_url {
         activity["assets"] = serde_json::json!({
-            "large_image": url,
+            "large_image": cover_asset_key(url),
             "large_text": state.album
         });
     }
@@ -261,6 +249,23 @@ fn build_activity(state: &PresenceState) -> serde_json::Value {
         });
     }
     activity
+}
+
+/// Spotify CDN covers use Discord's native `spotify:<id>` asset key, the same
+/// format as Discord's built-in Spotify integration. Unlike proxying an external
+/// HTTPS URL on every SET_ACTIVITY, this key stays stable across timestamp
+/// updates (seek/pause) without re-fetching or dropping the album art.
+fn cover_asset_key(url: &str) -> String {
+    if let Some(id) = url.strip_prefix("https://i.scdn.co/image/") {
+        if (1..=64).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return format!("spotify:{id}");
+        }
+    }
+    url.to_string()
 }
 
 #[cfg(test)]
@@ -283,7 +288,7 @@ mod tests {
         assert_eq!(a["type"], 2);
         assert_eq!(a["details"], "Around the World");
         assert_eq!(a["state"], "Daft Punk"); // Spotify: artist only
-        assert_eq!(a["assets"]["large_image"], "https://i.scdn.co/image/abc");
+        assert_eq!(a["assets"]["large_image"], "spotify:abc");
         assert_eq!(a["assets"]["large_text"], "Homework");
         assert_eq!(a["timestamps"]["start"], 1000);
         assert_eq!(a["timestamps"]["end"], 1429);
@@ -308,6 +313,18 @@ mod tests {
     fn clear_payload_uses_null_activity() {
         let p = activity_payload(None);
         assert_eq!(p["args"]["activity"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn cover_asset_key_uses_spotify_prefix_only_for_cdn() {
+        assert_eq!(
+            cover_asset_key("https://i.scdn.co/image/ab67616d0000b2730ae4f4d42e4a09f3a29f64ad"),
+            "spotify:ab67616d0000b2730ae4f4d42e4a09f3a29f64ad"
+        );
+        assert_eq!(
+            cover_asset_key("https://example.com/cover.jpg"),
+            "https://example.com/cover.jpg"
+        );
     }
 
     #[test]
