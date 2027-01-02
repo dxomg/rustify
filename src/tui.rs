@@ -302,7 +302,10 @@ fn seek_ratio(gauge: Rect, col: u16) -> f64 {
     if col < x || col >= x.saturating_add(gauge.width) {
         return 0.0;
     }
-    ((col.saturating_sub(x)) as f64 / gauge.width.max(1) as f64).clamp(0.0, 1.0)
+    // Last cell maps to 1.0 (100%), not (width-1)/width — important for the
+    // 10-cell volume bar where that would cap clicks at 90%.
+    let span = gauge.width.saturating_sub(1).max(1) as f64;
+    ((col.saturating_sub(x)) as f64 / span).clamp(0.0, 1.0)
 }
 
 struct App {
@@ -4783,10 +4786,14 @@ mod tests {
     fn gauge_click_maps_to_seek_ratio() {
         let g = rect(10, 20, 50, 1);
         assert!((seek_ratio(g, 10) - 0.0).abs() < 1e-9);
-        assert!((seek_ratio(g, 35) - 0.5).abs() < 1e-9);
-        assert!((seek_ratio(g, 59) - 0.98).abs() < 1e-9);
+        assert!((seek_ratio(g, 35) - 25.0 / 49.0).abs() < 1e-9);
+        assert!((seek_ratio(g, 59) - 1.0).abs() < 1e-9);
         assert!((seek_ratio(g, 5) - 0.0).abs() < 1e-9);
         assert!((seek_ratio(g, 80) - 0.0).abs() < 1e-9);
+        // 10-cell volume slider: rightmost cell reaches 100%.
+        let vol = rect(40, 10, 10, 1);
+        assert!((seek_ratio(vol, 49) - 1.0).abs() < 1e-9);
+        assert!((seek_ratio(vol, 40) - 0.0).abs() < 1e-9);
     }
 
     #[test]
